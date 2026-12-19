@@ -35,16 +35,16 @@ jobs:
           gradle assembleRelease --no-daemon --stacktrace
 
       - name: Collect APK
-        run: cp android/app/build/outputs/apk/release/app-release.apk hessaty.apk
+        run: cp android/app/build/outputs/apk/release/app-release.apk 7sa.apk
 
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.0
-          name: حصتي — تطبيق الأندرويد 1.0.0
+          tag_name: v1.0.1
+          name: 7SA — تطبيق الأندرويد 1.0.1
           body: |
-            تطبيق حصتي للأندرويد (يحمّل نفس الموقع: https://hessaty-class.pages.dev).
+            تطبيق 7SA للأندرويد (يحمّل نفس الموقع: https://hessaty-class.pages.dev).
 
-            التثبيت: نزّل `hessaty.apk` من تحت، وافتحه. أندرويد هيقول إن التطبيق من مصدر غير معروف — اسمح بالتثبيت من المتصفح.
+            التثبيت: نزّل `7sa.apk` من تحت، وافتحه. أندرويد هيقول إن التطبيق من مصدر غير معروف — اسمح بالتثبيت من المتصفح.
             بعد التثبيت: سجّل دخول بجوجل، واكتب كود المدرّسة في الإعدادات عشان تبدأ حصص.
-          files: hessaty.apk
+          files: 7sa.apk
           draft: false
