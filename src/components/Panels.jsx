@@ -115,7 +115,6 @@ export function PeoplePanel({ participants, isHost, hands, onMute, onVolume, onS
                 </div>
                 <div className="flex items-center gap-2 text-[10.5px] text-chalk/40">
                   <span className={p.micOn ? 'text-sage-200' : ''}>{p.micOn ? 'مايك شغال' : 'مايك مقفول'}</span>
-                  {p.camOn && <span>· كاميرا</span>}
                   {p.screenOn && <span>· بيشارك الشاشة</span>}
                 </div>
               </div>
@@ -281,7 +280,7 @@ const SUGGESTIONS = [
   'اكتبي ملخص سريع للسبورة',
 ];
 
-export function AiPanel({ messages, onAsk, onSummarize, busy, summary, onSaveSummary, saved }) {
+export function AiPanel({ messages, onAsk, onSummarize, busy, summary, onSaveSummary, saved, onSendToClass }) {
   const [text, setText] = useState('');
   const boxRef = useRef(null);
 
@@ -324,13 +323,22 @@ export function AiPanel({ messages, onAsk, onSummarize, busy, summary, onSaveSum
         )}
 
         {messages.map((m, i) => (
-          <div
-            key={i}
-            className={`whitespace-pre-wrap rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed ${
-              m.role === 'user' ? 'bg-clay/20 text-chalk/90' : 'bg-white/[0.06] text-chalk/85'
-            }`}
-          >
-            {m.content}
+          <div key={i}>
+            <div
+              className={`whitespace-pre-wrap rounded-2xl px-3.5 py-2.5 text-[13px] leading-relaxed ${
+                m.role === 'user' ? 'bg-clay/20 text-chalk/90' : 'bg-white/[0.06] text-chalk/85'
+              }`}
+            >
+              {m.content}
+            </div>
+            {onSendToClass && m.role !== 'user' && (
+              <button
+                onClick={() => onSendToClass(m.content)}
+                className="mt-1 inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.05] px-2 py-1 text-[11px] font-bold text-chalk/55 hover:bg-white/[0.1]"
+              >
+                <Send size={11} /> ابعتها للفصل
+              </button>
+            )}
           </div>
         ))}
 

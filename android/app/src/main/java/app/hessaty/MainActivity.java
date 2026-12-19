@@ -33,7 +33,6 @@ public class MainActivity extends Activity {
 
         if (Build.VERSION.SDK_INT >= 23) {
             requestPermissions(new String[]{
-                Manifest.permission.CAMERA,
                 Manifest.permission.RECORD_AUDIO
             }, REQ_PERMS);
         }
@@ -48,7 +47,7 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(true);
         s.setAllowContentAccess(true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setUserAgentString(s.getUserAgentString() + " 7SAApp/1.0.1");
+        s.setUserAgentString(s.getUserAgentString() + " 7SAApp/1.0.2");
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
         web.setWebViewClient(new WebViewClient());
@@ -56,7 +55,18 @@ public class MainActivity extends Activity {
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
-                runOnUiThread(() -> request.grant(request.getResources()));
+                // 7SA is microphone-only: never hand the page a camera grant
+                runOnUiThread(() -> {
+                    java.util.List<String> allow = new java.util.ArrayList<>();
+                    for (String r : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) allow.add(r);
+                    }
+                    if (allow.isEmpty()) {
+                        request.deny();
+                    } else {
+                        request.grant(allow.toArray(new String[0]));
+                    }
+                });
             }
 
             @Override

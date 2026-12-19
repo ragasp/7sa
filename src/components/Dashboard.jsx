@@ -25,7 +25,7 @@ import {
 } from 'lucide-react';
 import { Logo } from './Brand';
 import { supabase } from '../lib/supabase';
-import { requestMic, requestCam, deviceMessage } from '../lib/media';
+import { requestMic, deviceMessage } from '../lib/media';
 import { randomCode, randomId, fmtDateShort, fmtTime, fmtDuration, initials, avatarColor } from '../lib/format';
 
 const TABS = [
@@ -58,7 +58,6 @@ export default function Dashboard({ profile, onProfile, onEnterRoom }) {
   const [installEvt, setInstallEvt] = useState(null);
   const [standalone, setStandalone] = useState(false);
   const [micState, setMicState] = useState('');
-  const [camState, setCamState] = useState('');
   const [testing, setTesting] = useState(false);
 
   useEffect(() => {
@@ -308,6 +307,9 @@ export default function Dashboard({ profile, onProfile, onEnterRoom }) {
                   <h1 className="font-display text-[20px] font-semibold text-ink">انضم لحصة</h1>
                 </div>
                 <p className="mt-2 text-[13px] text-ink/55">اكتب كود الحصة اللي المدرّسة بعتته.</p>
+                <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-lg bg-clay/10 px-2 py-1 text-[11.5px] font-bold text-clay-700">
+                  <span className="h-1.5 w-1.5 rounded-full bg-clay" /> الحصة المباشرة محتاجة كود من المدرّسة عشان تدخل
+                </p>
                 <input
                   className="input mt-4 text-center text-[20px] font-extrabold tracking-[0.3em]"
                   placeholder="ABC123"
@@ -489,25 +491,9 @@ export default function Dashboard({ profile, onProfile, onEnterRoom }) {
                 >
                   <Mic size={14} /> اختبار المايك
                 </button>
-                <button
-                  className="btn-soft flex-1 !py-2.5 text-[12.5px]"
-                  disabled={testing}
-                  onClick={async () => {
-                    setTesting(true);
-                    setCamState('بنطلب الإذن…');
-                    const r = await requestCam();
-                    setCamState(r.ok ? 'الكاميرا شغالة ✓' : deviceMessage(r.reason));
-                    setTesting(false);
-                  }}
-                >
-                  <Video size={14} /> اختبار الكاميرا
-                </button>
               </div>
               {micState && (
                 <p className={`mt-2 text-[12px] font-bold ${micState.includes('✓') ? 'text-sage-700' : 'text-clay-700'}`}>{micState}</p>
-              )}
-              {camState && (
-                <p className={`mt-1 text-[12px] font-bold ${camState.includes('✓') ? 'text-sage-700' : 'text-clay-700'}`}>{camState}</p>
               )}
             </div>
 

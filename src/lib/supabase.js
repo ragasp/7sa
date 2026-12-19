@@ -34,14 +34,22 @@ export async function getRoomToken(room) {
 }
 
 export async function askAssistant(messages, context) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 25000);
   const res = await fetch('/api/ai', {
     method: 'POST',
+    signal: ctrl.signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ messages, context }),
   });
   const body = await res.json().catch(() => ({}));
+  clearTimeout(timer);
   if (!res.ok) throw new Error(body.error || 'ai-failed');
-  return body.text || '';
+  const text = body.text || '';
+  const sources = Array.isArray(body.sources) && body.sources.length
+    ? '\n\nالمصادر: ' + body.sources.map((s) => `${s.book} — صفحة ${s.page}`).join(' · ')
+    : '';
+  return text + sources;
 }
 
 export async function uploadBoardImage(blob, sessionId) {

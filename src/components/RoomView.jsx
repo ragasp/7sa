@@ -9,8 +9,6 @@ import {
 import {
   Mic,
   MicOff,
-  Video,
-  VideoOff,
   MonitorUp,
   MonitorOff,
   PencilLine,
@@ -308,7 +306,10 @@ export default function RoomView({ roomName, profile, onLeave }) {
           setFloaters((f) => [...f.slice(-14), { id: `${Date.now()}${Math.random()}`, e: msg.e, n: msg.n || '' }]);
           break;
         case 'stage':
-          if (msg.v === 'board' || msg.v === 'video') setStage(msg.v);
+          // only the host may move the whole class; students follow, never lead
+          if ((msg.v === 'board' || msg.v === 'video') && parseMeta(participant?.metadata).host) {
+            setStage(msg.v);
+          }
           break;
         case 'end':
           flash('المدرّسة قفلت الحصة', 'warn');
@@ -493,24 +494,11 @@ export default function RoomView({ roomName, profile, onLeave }) {
     }
   };
 
-  const toggleCam = async () => {
-    const lp = roomRef.current?.localParticipant;
-    if (!lp) return;
-    try {
-      await lp.setCameraEnabled(!me?.camOn);
-      setMediaIssue('');
-      force();
-    } catch (e) {
-      flash('مش قادرين نفتح الكاميرا — راجع إذن المتصفح', 'warn');
-    }
-  };
-
   const toggleShare = async () => {
     const lp = roomRef.current?.localParticipant;
     if (!lp) return;
     if (!canShareScreen()) {
       setShareHint(true);
-      flash('مشاركة الشاشة محتاجة كمبيوتر — من الموبايل شارك الكاميرا', 'warn');
       return;
     }
     try {
@@ -522,7 +510,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
       }
       force();
     } catch (e) {
-      flash('مشاركة الشاشة اتلغت أو المتصفح مش سامح', 'warn');
+      setShareHint(true);
     }
   };
 
@@ -553,7 +541,8 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const goStage = (v) => {
     setStage(v);
     setAnnotate(false);
-    send({ t: 'stage', v });
+    // the host decides what the class sees; a student only changes their own view
+    if (isHost) send({ t: 'stage', v });
   };
 
   const sendReaction = (emoji) => {
@@ -681,12 +670,9 @@ export default function RoomView({ roomName, profile, onLeave }) {
     }
     try {
       const room = roomRef.current;
-      const src =
-        screenSharer?.screenPub?.track ||
-        me?.camPub?.track ||
-        participants.find((p) => !p.isLocal && p.camOn)?.camPub?.track;
+      const src = screenSharer?.screenPub?.track;
       if (!src) {
-        flash('مفيش فيديو نتسجله — شارك الشاشة أو شغّل الكاميرا', 'warn');
+        flash('التسجيل بيبدأ لما حد يشارك الشاشة — من الموبايل استخدم السبورة', 'warn');
         return;
       }
       const canvas = document.createElement('canvas');
@@ -939,8 +925,14 @@ export default function RoomView({ roomName, profile, onLeave }) {
               </button>
             </div>
           )}
-          {boardVisible ? (
-            <div className="relative min-h-0 flex-1">
+          <VideoStage
+            participants={participants}
+            active={active}
+            screenSharer={screenSharer}
+            view={view}
+            board={
+              boardVisible ? (
+            <div className="relative h-full w-full">
               {stageScreen ? (
                 <div className="relative h-full w-full overflow-hidden rounded-2xl border border-white/10 bg-black">
                   <ScreenStage participant={screenSharer} />
@@ -973,13 +965,31 @@ export default function RoomView({ roomName, profile, onLeave }) {
                 />
               )}
             </div>
-          ) : (
-            <VideoStage
-              participants={participants}
-              active={active}
-              screenSharer={screenSharer}
-              view={view}
-            />
+              ) : null
+            }
+          />
+
+          {shareHint && (
+            <div className="absolute inset-0 z-40 flex items-end justify-center bg-black/60 p-4 md:items-center">
+              <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-ink-800 p-5 text-right shadow-2xl">
+                <div className="mb-2 flex items-center gap-2">
+                  <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-clay/20 text-clay-100">
+                    <MonitorUp size={17} />
+                  </span>
+                  <h3 className="text-[15px] font-extrabold text-chalk">مشاركة الشاشة من الموبايل</h3>
+                </div>
+                <p className="text-[12.5px] leading-relaxed text-chalk/70">
+                  أندرويد مش بيدّي المتصفح إذن يشارك الشاشة — دي حاجة في النظام نفسه، مش في 7SA. عشان تشارك شاشتك، افتح
+                  الحصة من كمبيوتر (Chrome على ويندوز أو ماك) وابدأ المشاركة من هناك.
+                </p>
+                <p className="mt-2 text-[12.5px] leading-relaxed text-chalk/55">
+                  ومن الموبايل عادي جدًا تشرح بالسبورة أو بملف PDF — الطلبة بيشوفوا نفس اللي بتكتبه لحظة بلحظة.
+                </p>
+                <button className="room-btn mt-4 w-full !py-2.5 text-[13px]" onClick={() => setShareHint(false)}>
+                  تمام
+                </button>
+              </div>
+            </div>
           )}
 
           {activePoll && (
@@ -1086,30 +1096,6 @@ export default function RoomView({ roomName, profile, onLeave }) {
             </div>
           )}
 
-          {/* thumbnails while board is open */}
-          {boardVisible && (
-            <div className="scroll-thin flex shrink-0 gap-1.5 overflow-x-auto pb-1">
-              {participants.map((p) => (
-                <div key={p.identity} className="relative h-[62px] w-[92px] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-ink-800">
-                  {p.camOn ? (
-                    <CameraTile participant={p} small />
-                  ) : (
-                    <div className="flex h-full w-full items-center justify-center">
-                      <span
-                        className="flex h-7 w-7 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                        style={{ background: avatarColor(p.name) }}
-                      >
-                        {initials(p.name)}
-                      </span>
-                    </div>
-                  )}
-                  <span className="absolute bottom-1 right-1 max-w-[80px] truncate rounded bg-black/60 px-1 text-[9px] font-bold text-white/85">
-                    {p.name}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
         </section>
 
         {/* side panel */}
@@ -1157,6 +1143,14 @@ export default function RoomView({ roomName, profile, onLeave }) {
                   summary={summary}
                   onSaveSummary={saveSummary}
                   saved={summarySaved}
+                  onSendToClass={
+                    isHost
+                      ? (text) => {
+                          sendChat(text);
+                          flash('اتبعتت للفصل في الشات');
+                        }
+                      : null
+                  }
                 />
               )}
             </div>
@@ -1169,9 +1163,6 @@ export default function RoomView({ roomName, profile, onLeave }) {
         <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-center gap-1.5">
           <CtrlBtn on={me?.micOn} onClick={toggleMic} title={me?.micOn ? 'اكتم المايك' : 'افتح المايك'}>
             {me?.micOn ? <Mic size={17} /> : <MicOff size={17} />}
-          </CtrlBtn>
-          <CtrlBtn on={me?.camOn} onClick={toggleCam} title={me?.camOn ? 'اقفل الكاميرا' : 'شغّل الكاميرا'}>
-            {me?.camOn ? <Video size={17} /> : <VideoOff size={17} />}
           </CtrlBtn>
           {isHost && (
             <CtrlBtn on={!!screenSharer && screenSharer.isLocal} onClick={toggleShare} title="مشاركة الشاشة">
@@ -1306,26 +1297,6 @@ function ToolBtn({ active, onClick, title, children }) {
   );
 }
 
-function CameraTile({ participant, small }) {
-  const ref = useRef(null);
-  const pub = participant.camPub;
-  const track = pub?.track;
-  const sid = track?.sid;
-
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || !track) return;
-    track.attach(el);
-    return () => {
-      try {
-        track.detach(el);
-      } catch (e) {}
-    };
-  }, [sid]);
-
-  return <video ref={ref} autoPlay playsInline muted={participant.isLocal} className="h-full w-full object-cover" />;
-}
-
 function ScreenStage({ participant }) {
   const ref = useRef(null);
   const track = participant?.screenPub?.track;
@@ -1386,18 +1357,15 @@ function PollOverlay({ poll, myId, onVote, isHost }) {
   );
 }
 
-function VideoStage({ participants, active, screenSharer, view }) {
+function VideoStage({ participants, active, screenSharer, view, board }) {
   const speaking = (p) => active.includes(p.identity) && p.micOn;
   const host = participants.find((p) => p.host);
-  const main =
-    screenSharer ||
-    participants.find((p) => speaking(p)) ||
-    host ||
-    participants.find((p) => !p.isLocal && p.camOn) ||
-    participants[0];
+  // the teacher (or whoever shares the screen) keeps the big area and stays there;
+  // students only ever live in the strip at the bottom
+  const main = screenSharer || host || participants[0];
   const rest = participants.filter((p) => p !== main);
 
-  if (view === 'grid' && !screenSharer) {
+  if (view === 'grid' && !screenSharer && !board) {
     const count = participants.length;
     const cols = count <= 1 ? 1 : count <= 4 ? 2 : count <= 9 ? 3 : 4;
     return (
@@ -1407,18 +1375,14 @@ function VideoStage({ participants, active, screenSharer, view }) {
       >
         {participants.map((p) => (
           <div key={p.identity} className={`tile ${speaking(p) ? 'speaking-ring' : ''}`}>
-            {p.camOn ? (
-              <CameraTile participant={p} />
-            ) : (
-              <div className="flex h-full w-full items-center justify-center">
-                <span
-                  className="flex h-14 w-14 items-center justify-center rounded-full text-[17px] font-bold text-white md:h-16 md:w-16"
-                  style={{ background: avatarColor(p.name) }}
-                >
-                  {initials(p.name)}
-                </span>
-              </div>
-            )}
+            <div className="flex h-full w-full items-center justify-center">
+              <span
+                className="flex h-14 w-14 items-center justify-center rounded-full text-[17px] font-bold text-white md:h-16 md:w-16"
+                style={{ background: avatarColor(p.name) }}
+              >
+                {initials(p.name)}
+              </span>
+            </div>
             <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2">
               <span className="tile-badge max-w-[70%] truncate">
                 {p.host && <Crown size={10} className="text-clay-200" />}
@@ -1437,13 +1401,13 @@ function VideoStage({ participants, active, screenSharer, view }) {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2">
-      <div className={`tile relative flex-1 ${main && speaking(main) ? 'speaking-ring' : ''}`}>
-        {!main ? (
+      <div className={`tile relative flex-1 ${!board && main && speaking(main) ? 'speaking-ring' : ''}`}>
+        {board ? (
+          board
+        ) : !main ? (
           <div className="flex h-full w-full items-center justify-center text-[13px] text-chalk/40">مستنيين حد يدخل…</div>
         ) : screenSharer ? (
           <ScreenStage participant={main} />
-        ) : main.camOn ? (
-          <CameraTile participant={main} />
         ) : (
           <div className="flex h-full w-full items-center justify-center">
             <span
@@ -1454,7 +1418,7 @@ function VideoStage({ participants, active, screenSharer, view }) {
             </span>
           </div>
         )}
-        {main && (
+        {main && !board && (
           <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2">
             <span className="tile-badge max-w-[70%] truncate">
               {screenSharer ? <MonitorUp size={10} className="text-sage-200" /> : null}
@@ -1467,7 +1431,7 @@ function VideoStage({ participants, active, screenSharer, view }) {
             </span>
           </div>
         )}
-        {main && speaking(main) && (
+        {main && !board && speaking(main) && (
           <span className="absolute right-2 top-2 flex items-center gap-1 rounded-lg bg-sage/90 px-1.5 py-0.5 text-[10px] font-bold text-ink">
             <span className="flex gap-[2px]">
               <i className="h-2 w-[2px] animate-pulse bg-ink" />
@@ -1480,34 +1444,31 @@ function VideoStage({ participants, active, screenSharer, view }) {
       </div>
 
       {rest.length > 0 && (
-        <div className="scroll-thin flex shrink-0 justify-end gap-1.5 overflow-x-auto pb-1">
+        <div className="scroll-thin flex shrink-0 items-stretch gap-1.5 overflow-x-auto pb-1">
           {rest.map((p) => (
             <div
               key={p.identity}
-              className={`relative h-[72px] w-[112px] shrink-0 overflow-hidden rounded-xl border bg-ink-800 ${
-                speaking(p) ? 'border-sage ring-1 ring-sage/50' : 'border-white/10'
+              className={`relative h-[74px] min-w-0 flex-1 basis-0 overflow-hidden rounded-xl border bg-ink-800 ${
+                speaking(p) ? 'border-sage ring-2 ring-sage/60' : 'border-white/10'
               }`}
+              style={{ maxWidth: rest.length <= 4 ? '25%' : '96px', minWidth: '72px' }}
             >
-              {p.camOn ? (
-                <CameraTile participant={p} small />
-              ) : (
-                <div className="flex h-full w-full items-center justify-center">
-                  <span
-                    className="flex h-7 w-7 items-center justify-center rounded-full text-[10px] font-bold text-white"
-                    style={{ background: avatarColor(p.name) }}
-                  >
-                    {initials(p.name)}
-                  </span>
-                </div>
-              )}
-              <div className="absolute inset-x-1 bottom-1 flex items-center justify-between gap-1">
-                <span className="max-w-[76px] truncate rounded bg-black/60 px-1 text-[9px] font-bold text-white/90">
+              <div className="flex h-full w-full items-center justify-center">
+                <span
+                  className="flex h-7 w-7 items-center justify-center rounded-full text-[10px] font-bold text-white"
+                  style={{ background: avatarColor(p.name) }}
+                >
+                  {initials(p.name)}
+                </span>
+              </div>
+              <div className="absolute inset-x-1 bottom-1 flex items-center gap-1">
+                <span className="min-w-0 flex-1 truncate rounded bg-black/60 px-1 py-[1px] text-[9px] font-bold text-white/90">
                   {p.name}
                 </span>
                 {p.micOn ? (
-                  <Mic size={10} className={speaking(p) ? 'text-sage-200' : 'text-white/45'} />
+                  <Mic size={11} className={speaking(p) ? 'text-sage-200' : 'text-white/50'} />
                 ) : (
-                  <MicOff size={10} className="text-red-300/80" />
+                  <MicOff size={11} className="text-red-300/80" />
                 )}
               </div>
             </div>

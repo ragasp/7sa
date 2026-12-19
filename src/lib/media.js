@@ -77,24 +77,12 @@ export function requestMic() {
   return inFlight;
 }
 
-export function requestCam() {
-  if (!canUseDevices()) return Promise.resolve({ ok: false, reason: 'unsupported' });
-  return navigator.mediaDevices
-    .getUserMedia({ audio: false, video: { width: 640 } })
-    .then((stream) => {
-      stream.getTracks().forEach((t) => t.stop());
-      return { ok: true };
-    })
-    .catch((e) => ({ ok: false, reason: classify(e), detail: e?.message || String(e) }));
-}
-
 export async function permissionState() {
   try {
     const mic = await navigator.permissions.query({ name: 'microphone' });
-    const cam = await navigator.permissions.query({ name: 'camera' });
-    return { mic: mic.state, cam: cam.state };
+    return { mic: mic.state };
   } catch (e) {
-    return { mic: 'unknown', cam: 'unknown' };
+    return { mic: 'unknown' };
   }
 }
 
