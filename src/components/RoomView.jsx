@@ -37,12 +37,13 @@ import {
   Maximize2,
   LayoutGrid,
   Smile,
+  Volume2,
 } from 'lucide-react';
 import Whiteboard from './Whiteboard';
 import { ChatPanel, PeoplePanel, PollsPanel, AiPanel } from './Panels';
 import { supabase, getRoomToken, LIVEKIT_URL, askAssistant, uploadBoardImage } from '../lib/supabase';
 import { fmtDuration, initials, avatarColor } from '../lib/format';
-import { requestMic, deviceMessage, canShareScreen } from '../lib/media';
+import { requestMic, acquireMicStream, stopStream, deviceMessage, canShareScreen } from '../lib/media';
 import { Mark } from './Brand';
 
 const TOPIC = 'cls';
@@ -89,6 +90,8 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const [floaters, setFloaters] = useState([]);
   const [mediaIssue, setMediaIssue] = useState('');
   const [needsMicTap, setNeedsMicTap] = useState(false);
+  const [soundBlocked, setSoundBlocked] = useState(false);
+  const micStreamRef = useRef(null);
   const [micBusy, setMicBusy] = useState(false);
   const [shareHint, setShareHint] = useState(false);
   const [boardMode, setBoardMode] = useState('board');
@@ -136,6 +139,26 @@ export default function RoomView({ roomName, profile, onLeave }) {
     }
   }, []);
 
+  // Android/iOS block remote audio until the page has a real user gesture.
+  useEffect(() => {
+    const unlock = () => {
+      const r = roomRef.current;
+      if (r && !r.canPlaybackAudio) {
+        r.startAudio()
+          .then(() => setSoundBlocked(false))
+          .catch(() => {});
+      }
+    };
+    document.addEventListener('pointerdown', unlock, true);
+    document.addEventListener('touchstart', unlock, true);
+    document.addEventListener('keydown', unlock, true);
+    return () => {
+      document.removeEventListener('pointerdown', unlock, true);
+      document.removeEventListener('touchstart', unlock, true);
+      document.removeEventListener('keydown', unlock, true);
+    };
+  }, []);
+
   /* ------------------------------ connect ------------------------------ */
   useEffect(() => {
     let disposed = false;
@@ -159,7 +182,8 @@ export default function RoomView({ roomName, profile, onLeave }) {
         force();
       })
       .on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
-        if (track.kind === Track.Kind.Audio) {
+        // never play our own audio back to us (that is the self-echo people hear)
+        if (track.kind === Track.Kind.Audio && participant.identity !== room.localParticipant.identity) {
           const el = track.attach();
           el.style.position = 'absolute';
           el.style.width = '1px';
@@ -185,6 +209,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
       .on(RoomEvent.ParticipantMetadataChanged, () => force())
       .on(RoomEvent.ConnectionQualityChanged, () => force())
       .on(RoomEvent.ActiveSpeakersChanged, (speakers) => setActive(speakers.map((s) => s.identity)))
+      .on(RoomEvent.AudioPlaybackStatusChanged, () => setSoundBlocked(!room.canPlaybackAudio))
       .on(RoomEvent.Disconnected, () => {
         if (!disposed) setConn('ended');
       })
@@ -436,19 +461,30 @@ export default function RoomView({ roomName, profile, onLeave }) {
     const lp = roomRef.current?.localParticipant;
     if (!lp || micBusy) return;
     const wantOn = !me?.micOn;
-    if (wantOn) {
-      setMicBusy(true);
-      const probe = await requestMic();
-      if (!probe.ok) {
-        setMicBusy(false);
-        setMediaIssue(deviceMessage(probe.reason));
-        return;
-      }
-    }
+    setMicBusy(true);
     try {
-      await lp.setMicrophoneEnabled(wantOn);
-      setMediaIssue('');
-      setNeedsMicTap(false);
+      if (wantOn) {
+        const got = await acquireMicStream();
+        if (!got.ok) {
+          setMediaIssue(deviceMessage(got.reason));
+          return;
+        }
+        micStreamRef.current = got.stream;
+        // drop any older mic publication first, so the room never carries two copies
+        const oldPub = lp.getTrackPublication(Track.Source.Microphone);
+        if (oldPub?.track) await lp.unpublishTrack(oldPub.track, true).catch(() => {});
+        await lp.publishTrack(got.track, { source: Track.Source.Microphone, name: 'mic' });
+        setMediaIssue('');
+        setNeedsMicTap(false);
+      } else {
+        const pub = lp.getTrackPublication(Track.Source.Microphone);
+        if (pub?.track) {
+          await lp.unpublishTrack(pub.track, true);
+        }
+        await lp.setMicrophoneEnabled(false).catch(() => {});
+        stopStream(micStreamRef.current);
+        micStreamRef.current = null;
+      }
     } catch (e) {
       setMediaIssue(deviceMessage('denied'));
     } finally {
@@ -626,7 +662,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
       goStage('board');
       setBoardMode('doc');
     } catch (e) {
-      flash('مش عارفين نفتح الملف ده — جرّب PDF تاني', 'warn');
+      flash(`مش عارفين نفتح الملف ده — جرّب PDF تاني${e?.message ? ` (${String(e.message).slice(0, 40)})` : ''}`, 'warn');
     }
   }
 
@@ -882,6 +918,27 @@ export default function RoomView({ roomName, profile, onLeave }) {
               </button>
             </div>
           )}
+          {soundBlocked && (
+            <div className="room-panel flex shrink-0 items-center gap-3 px-3 py-2">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-clay/20 text-clay-100">
+                <Volume2 size={15} />
+              </span>
+              <p className="min-w-0 flex-1 text-[12.5px] font-bold text-chalk/85">
+                صوت الحصة مقفول — اضغط عشان تسمع المدرّسة والطلبة
+              </p>
+              <button
+                className="room-btn shrink-0 !py-2 text-[12px]"
+                onClick={() => {
+                  const r = roomRef.current;
+                  r?.startAudio()
+                    .then(() => setSoundBlocked(false))
+                    .catch(() => {});
+                }}
+              >
+                <Volume2 size={13} /> شغّل الصوت
+              </button>
+            </div>
+          )}
           {boardVisible ? (
             <div className="relative min-h-0 flex-1">
               {stageScreen ? (
@@ -990,8 +1047,8 @@ export default function RoomView({ roomName, profile, onLeave }) {
                 <FileUp size={14} /> PDF
                 <input
                   type="file"
-                  accept="application/pdf"
-                  className="hidden"
+                  accept="application/pdf,.pdf"
+                  className="sr-only"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) loadPdf(f, 1);

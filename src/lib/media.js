@@ -30,6 +30,35 @@ function classify(e) {
   return 'unknown';
 }
 
+/**
+ * Opens the microphone once and KEEPS the stream. The caller publishes this
+ * exact track, so the device that just answered the permission prompt is the
+ * one that goes on air (no second getUserMedia, which Android often refuses).
+ */
+export async function acquireMicStream() {
+  if (!canUseDevices()) return { ok: false, reason: 'unsupported' };
+  if (!window.isSecureContext) return { ok: false, reason: 'insecure' };
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false,
+    });
+    const track = stream.getAudioTracks()[0];
+    if (!track) return { ok: false, reason: 'notfound' };
+    return { ok: true, stream, track };
+  } catch (e) {
+    return { ok: false, reason: classify(e), detail: e?.message || String(e) };
+  }
+}
+
+export function stopStream(stream) {
+  try {
+    stream?.getTracks?.().forEach((t) => t.stop());
+  } catch (e) {
+    /* ignore */
+  }
+}
+
 /** One shared microphone request. Reuses an in-flight promise. */
 export function requestMic() {
   if (inFlight) return inFlight;

@@ -2,19 +2,29 @@ package app.hessaty;
 
 import android.Manifest;
 import android.annotation.SuppressLint;
+import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.webkit.PermissionRequest;
+import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
-import android.app.Activity;
+
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends Activity {
     private static final String START_URL = "https://hessaty-class.pages.dev/";
+    private static final int REQ_FILE = 1002;
+    private static final int REQ_PERMS = 1001;
+
     private WebView web;
+    private ValueCallback<Uri[]> fileCallback;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
@@ -25,7 +35,7 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{
                 Manifest.permission.CAMERA,
                 Manifest.permission.RECORD_AUDIO
-            }, 1001);
+            }, REQ_PERMS);
         }
 
         web = new WebView(this);
@@ -34,27 +44,95 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setDatabaseEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
-        s.setAllowFileAccess(false);
-        s.setAllowContentAccess(false);
+        // content:// access is what lets the file picker hand a PDF to the page
+        s.setAllowFileAccess(true);
+        s.setAllowContentAccess(true);
         s.setCacheMode(WebSettings.LOAD_DEFAULT);
-        s.setUserAgentString(s.getUserAgentString() + " HessatyApp/1.0");
+        s.setUserAgentString(s.getUserAgentString() + " 7SAApp/1.0.1");
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
 
         web.setWebViewClient(new WebViewClient());
+
         web.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
                 runOnUiThread(() -> request.grant(request.getResources()));
             }
+
+            @Override
+            public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
+                if (fileCallback != null) {
+                    fileCallback.onReceiveValue(null);
+                }
+                fileCallback = callback;
+
+                Intent content = new Intent(Intent.ACTION_GET_CONTENT);
+                content.addCategory(Intent.CATEGORY_OPENABLE);
+                content.setType("*/*");
+
+                String[] accept = params != null ? params.getAcceptTypes() : null;
+                List<String> mimes = new ArrayList<>();
+                if (accept != null) {
+                    for (String a : accept) {
+                        if (a == null) continue;
+                        for (String part : a.split(",")) {
+                            String m = part.trim();
+                            if (m.isEmpty()) continue;
+                            if (m.startsWith(".")) {
+                                if (m.equals(".pdf")) mimes.add("application/pdf");
+                            } else {
+                                mimes.add(m);
+                            }
+                        }
+                    }
+                }
+                if (!mimes.isEmpty()) {
+                    content.putExtra(Intent.EXTRA_MIME_TYPES, mimes.toArray(new String[0]));
+                    content.setType(mimes.get(0));
+                }
+
+                Intent chooser = Intent.createChooser(content, "اختار ملف");
+                // the storage access framework picker is the one that always resolves
+                try {
+                    startActivityForResult(chooser, REQ_FILE);
+                } catch (Exception e) {
+                    fileCallback = null;
+                    return false;
+                }
+                return true;
+            }
         });
 
         setContentView(web);
-        // keep the WebView below the status bar so the app bar never hides under it
         if (Build.VERSION.SDK_INT >= 21) {
             getWindow().setStatusBarColor(0xFF10201C);
             getWindow().setNavigationBarColor(0xFF0A1512);
         }
         web.loadUrl(START_URL);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQ_FILE) {
+            Uri[] results = null;
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                if (data.getClipData() != null) {
+                    int count = data.getClipData().getItemCount();
+                    results = new Uri[count];
+                    for (int i = 0; i < count; i++) {
+                        results[i] = data.getClipData().getItemAt(i).getUri();
+                    }
+                } else if (data.getData() != null) {
+                    results = new Uri[]{data.getData()};
+                }
+            }
+            if (fileCallback != null) {
+                fileCallback.onReceiveValue(results);
+                fileCallback = null;
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
     }
 
     @Override
