@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.wrangler/
+.env
+.dev.vars
+patch*.py
+android/.gradle/
+android/app/build/
+android/build/
+*.keystore
+*.log

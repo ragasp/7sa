@@ -1,0 +1,40 @@
+plugins { id 'com.android.application' }
+
+android {
+  namespace 'app.hessaty'
+  compileSdk 34
+
+  defaultConfig {
+    applicationId 'app.hessaty'
+    minSdk 23
+    targetSdk 34
+    versionCode 1
+    versionName '1.0.0'
+  }
+
+  signingConfigs {
+    release {
+      storeFile file(System.getenv('HESSATY_KEYSTORE') ?: 'release.keystore')
+      storePassword System.getenv('HESSATY_STORE_PASS') ?: 'hessaty2026'
+      keyAlias System.getenv('HESSATY_KEY_ALIAS') ?: 'hessaty'
+      keyPassword System.getenv('HESSATY_KEY_PASS') ?: 'hessaty2026'
+    }
+  }
+
+  buildTypes {
+    release {
+      minifyEnabled false
+      signingConfig signingConfigs.release
+    }
+    debug {
+      signingConfig signingConfigs.release
+    }
+  }
+
+  lint { checkReleaseBuilds false; abortOnError false }
+
+  compileOptions {
+    sourceCompatibility JavaVersion.VERSION_17
+    targetCompatibility JavaVersion.VERSION_17
+  }
+}

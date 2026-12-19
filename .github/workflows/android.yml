@@ -1,0 +1,50 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: Build signed APK
+        working-directory: android
+        env:
+          HESSATY_STORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+          HESSATY_KEY_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -n "${{ secrets.KEYSTORE_B64 }}" ]; then
+            echo "${{ secrets.KEYSTORE_B64 }}" | base64 -d > app/release.keystore
+          fi
+          gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: cp android/app/build/outputs/apk/release/app-release.apk hessaty.apk
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: حصتي — تطبيق الأندرويد 1.0.0
+          body: |
+            تطبيق حصتي للأندرويد (يحمّل نفس الموقع: https://hessaty-class.pages.dev).
+
+            التثبيت: نزّل `hessaty.apk` من تحت، وافتحه. أندرويد هيقول إن التطبيق من مصدر غير معروف — اسمح بالتثبيت من المتصفح.
+            بعد التثبيت: سجّل دخول بجوجل، واكتب كود المدرّسة في الإعدادات عشان تبدأ حصص.
+          files: hessaty.apk
+          draft: false

@@ -1,0 +1,1462 @@
+import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
+import {
+  Room,
+  RoomEvent,
+  Track,
+  ConnectionState,
+  VideoPresets,
+} from 'livekit-client';
+import {
+  Mic,
+  MicOff,
+  Video,
+  VideoOff,
+  MonitorUp,
+  MonitorOff,
+  PencilLine,
+  Hand,
+  MessageSquare,
+  Users,
+  Sparkles,
+  BarChart3,
+  PhoneOff,
+  Crown,
+  Copy,
+  Check,
+  X,
+  FileUp,
+  Eraser,
+  Trash2,
+  Circle,
+  Loader2,
+  Radio,
+  ChevronLeft,
+  ChevronRight,
+  Disc,
+  Square,
+  Maximize2,
+  LayoutGrid,
+  Smile,
+} from 'lucide-react';
+import Whiteboard from './Whiteboard';
+import { ChatPanel, PeoplePanel, PollsPanel, AiPanel } from './Panels';
+import { supabase, getRoomToken, LIVEKIT_URL, askAssistant, uploadBoardImage } from '../lib/supabase';
+import { fmtDuration, initials, avatarColor } from '../lib/format';
+import { requestMic, deviceMessage, canShareScreen } from '../lib/media';
+import { Mark } from './Brand';
+
+const TOPIC = 'cls';
+
+function parseMeta(metadata) {
+  try {
+    return JSON.parse(metadata || '{}') || {};
+  } catch {
+    return {};
+  }
+}
+
+export default function RoomView({ roomName, profile, onLeave }) {
+  const roomRef = useRef(null);
+  const [conn, setConn] = useState('connecting');
+  const [error, setError] = useState('');
+  const [info, setInfo] = useState(null);
+  const [isHost, setIsHost] = useState(false);
+  const [tick, force] = useReducer((x) => x + 1, 0);
+  const [active, setActive] = useState([]);
+  const [panel, setPanel] = useState(null);
+  const [stage, setStage] = useState('video');
+  const [annotate, setAnnotate] = useState(false);
+  const [messages, setMessages] = useState([]);
+  const [hands, setHands] = useState({});
+  const [polls, setPolls] = useState({});
+  const [volumes, setVolumes] = useState({});
+  const [strokes, setStrokes] = useState([]);
+  const [board, setBoard] = useState({ bg: null, aspect: null, page: 0, pages: 0, name: '' });
+  const [tool, setTool] = useState('pen');
+  const [color, setColor] = useState('#D9603B');
+  const [size, setSize] = useState(3);
+  const [toast, setToast] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [aiMessages, setAiMessages] = useState([]);
+  const [aiBusy, setAiBusy] = useState(false);
+  const [summary, setSummary] = useState('');
+  const [summarySaved, setSummarySaved] = useState(false);
+  const [showInvite, setShowInvite] = useState(false);
+  const [view, setView] = useState('focus');
+  const [reactOpen, setReactOpen] = useState(false);
+  const [floaters, setFloaters] = useState([]);
+  const [mediaIssue, setMediaIssue] = useState('');
+  const [needsMicTap, setNeedsMicTap] = useState(false);
+  const [micBusy, setMicBusy] = useState(false);
+  const [shareHint, setShareHint] = useState(false);
+  const [boardMode, setBoardMode] = useState('board');
+
+  const strokesRef = useRef([]);
+  const volumesRef = useRef({});
+  const messagesRef = useRef([]);
+  const pollsRef = useRef({});
+  const pdfRef = useRef(null);
+  const recorderRef = useRef(null);
+  const startedRef = useRef(Date.now());
+  const isHostRef = useRef(false);
+
+  useEffect(() => {
+    isHostRef.current = isHost;
+  }, [isHost]);
+  useEffect(() => {
+    strokesRef.current = strokes;
+  }, [strokes]);
+  useEffect(() => {
+    volumesRef.current = volumes;
+  }, [volumes]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+  useEffect(() => {
+    pollsRef.current = polls;
+  }, [polls]);
+
+  const flash = useCallback((msg, kind = 'info') => {
+    setToast({ msg, kind, id: Date.now() });
+    setTimeout(() => setToast((t) => (t && Date.now() - t.id >= 2400 ? null : t)), 2600);
+  }, []);
+
+  const send = useCallback((obj) => {
+    const room = roomRef.current;
+    if (!room || room.state !== ConnectionState.Connected) return;
+    try {
+      room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(obj)), {
+        reliable: true,
+        topic: TOPIC,
+      });
+    } catch (e) {
+      /* ignore */
+    }
+  }, []);
+
+  /* ------------------------------ connect ------------------------------ */
+  useEffect(() => {
+    let disposed = false;
+    const room = new Room({
+      adaptiveStream: true,
+      dynacast: true,
+      videoCaptureDefaults: { resolution: VideoPresets.h720.resolution },
+    });
+    roomRef.current = room;
+
+    const audioEls = {};
+
+    room
+      .on(RoomEvent.ParticipantConnected, () => force())
+      .on(RoomEvent.ParticipantDisconnected, (p) => {
+        setHands((h) => {
+          const next = { ...h };
+          delete next[p.identity];
+          return next;
+        });
+        force();
+      })
+      .on(RoomEvent.TrackSubscribed, (track, pub, participant) => {
+        if (track.kind === Track.Kind.Audio) {
+          const el = track.attach();
+          el.style.position = 'absolute';
+          el.style.width = '1px';
+          el.style.height = '1px';
+          el.style.opacity = '0';
+          el.setAttribute('data-lk-audio', participant.identity);
+          document.body.appendChild(el);
+          audioEls[track.sid] = el;
+          const v = volumesRef.current[participant.identity];
+          if (typeof v === 'number') track.setVolume?.(v);
+        }
+        force();
+      })
+      .on(RoomEvent.TrackUnsubscribed, (track) => {
+        track.detach().forEach((el) => el.remove());
+        delete audioEls[track.sid];
+        force();
+      })
+      .on(RoomEvent.TrackMuted, () => force())
+      .on(RoomEvent.TrackUnmuted, () => force())
+      .on(RoomEvent.LocalTrackPublished, () => force())
+      .on(RoomEvent.LocalTrackUnpublished, () => force())
+      .on(RoomEvent.ParticipantMetadataChanged, () => force())
+      .on(RoomEvent.ConnectionQualityChanged, () => force())
+      .on(RoomEvent.ActiveSpeakersChanged, (speakers) => setActive(speakers.map((s) => s.identity)))
+      .on(RoomEvent.Disconnected, () => {
+        if (!disposed) setConn('ended');
+      })
+      .on(RoomEvent.DataReceived, (payload, participant) => {
+        let msg;
+        try {
+          msg = JSON.parse(new TextDecoder().decode(payload));
+        } catch {
+          return;
+        }
+        handleMessage(msg, participant);
+      });
+
+    function handleMessage(msg, participant) {
+      const from = participant?.identity || '';
+      switch (msg.t) {
+        case 'c':
+          setMessages((m) => [...m, { id: msg.id, name: msg.n, text: msg.x, ts: msg.ts, mine: false }]);
+          break;
+        case 'h':
+          setHands((h) => ({ ...h, [from]: !!msg.up }));
+          if (msg.up) flash('✋ حد رفع يده');
+          break;
+        case 'm':
+          if (msg.to === room.localParticipant.identity) {
+            room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+            flash('المدرّسة كتمت المايك بتاعك', 'warn');
+          }
+          break;
+        case 'ma':
+          if (from !== room.localParticipant.identity) {
+            room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+            flash('المدرّسة كتمت كل المايكات', 'warn');
+          }
+          break;
+        case 'au':
+          if (msg.to === room.localParticipant.identity) flash('المدرّسة بتطلب منك تفتح المايك', 'warn');
+          break;
+        case 'p':
+          setPolls((p) => ({ ...p, [msg.id]: { id: msg.id, q: msg.q, options: msg.o, votes: {}, ended: false, createdAt: Date.now() } }));
+          flash('استفتاء جديد — جاوب دلوقتي');
+          if (!isHostRef.current) setPanel((cur) => cur || 'polls');
+          break;
+        case 'v':
+          setPolls((p) => {
+            const poll = p[msg.id];
+            if (!poll) return p;
+            return { ...p, [msg.id]: { ...poll, votes: { ...poll.votes, [from]: msg.i } } };
+          });
+          break;
+        case 'pe':
+          setPolls((p) => (p[msg.id] ? { ...p, [msg.id]: { ...p[msg.id], ended: true } } : p));
+          break;
+        case 'd':
+          setStrokes((prev) => {
+            const i = prev.findIndex((s) => s.id === msg.s.id);
+            if (i === -1) return [...prev, msg.s];
+            const next = prev.slice();
+            next[i] = msg.s;
+            return next;
+          });
+          break;
+        case 'u':
+          setStrokes((prev) => {
+            const layer = msg.layer || 'board';
+            const idx = [...prev].reverse().findIndex((st) => (st.layer || 'board') === layer);
+            if (idx === -1) return prev;
+            const real = prev.length - 1 - idx;
+            return prev.filter((_, i) => i !== real);
+          });
+          break;
+        case 'cl':
+          setStrokes((prev) => prev.filter((st) => (st.layer || 'board') !== (msg.layer || 'board')));
+          break;
+        case 'bg':
+          setBoard({ bg: msg.url, aspect: msg.aspect || null, page: msg.page || 0, pages: msg.pages || 0, name: msg.name || '' });
+          if (!msg.silent) flash('المدرّسة فتحت ملف على السبورة');
+          break;
+        case 'sr':
+          if (room.localParticipant.permissions?.canPublish) {
+            const all = strokesRef.current;
+            const chunk = 120;
+            const n = Math.ceil(all.length / chunk) || 1;
+            for (let i = 0; i < n; i++) {
+              send({ t: 'ss', i, n, items: all.slice(i * chunk, (i + 1) * chunk) });
+            }
+          }
+          break;
+        case 'ss':
+          setStrokes((prev) => {
+            if (msg.i === 0) return [...msg.items];
+            return [...prev, ...msg.items];
+          });
+          break;
+        case 'react':
+          setFloaters((f) => [...f.slice(-14), { id: `${Date.now()}${Math.random()}`, e: msg.e, n: msg.n || '' }]);
+          break;
+        case 'stage':
+          if (msg.v === 'board' || msg.v === 'video') setStage(msg.v);
+          break;
+        case 'end':
+          flash('المدرّسة قفلت الحصة', 'warn');
+          setTimeout(() => setConn('ended'), 800);
+          break;
+        case 'k':
+          if (msg.to === room.localParticipant.identity) {
+            flash('تم إخراجك من الحصة', 'warn');
+            setTimeout(() => setConn('ended'), 600);
+          }
+          break;
+        default:
+          break;
+      }
+    }
+
+    (async () => {
+      try {
+        const { data: roomInfo, error: rErr } = await supabase.rpc('cls_room_info', { p_room: roomName });
+        if (rErr) throw new Error(rErr.message);
+        if (!roomInfo) throw new Error('not-found');
+        if (roomInfo.status !== 'live') {
+          setInfo(roomInfo);
+          setConn('ended');
+          return;
+        }
+        setInfo(roomInfo);
+        const t0 = Date.parse(roomInfo.started_at || '');
+        startedRef.current = Number.isFinite(t0) ? t0 : Date.now();
+
+        const tok = await getRoomToken(roomName);
+        setIsHost(!!tok.isHost);
+        if (tok.isHost) {
+          const { data: row } = await supabase
+            .from('cls_sessions')
+            .select('join_code')
+            .eq('room', roomName)
+            .maybeSingle();
+          if (row?.join_code) setInfo((prev) => ({ ...prev, join_code: row.join_code }));
+        }
+        await room.connect(tok.url || LIVEKIT_URL, tok.token);
+        if (disposed) return;
+        setConn('connected');
+
+        // join muted; the mic opens on the user's first tap so the browser
+        // sees exactly one permission request, tied to a real gesture.
+        setNeedsMicTap(true);
+        force();
+
+        // attendance
+        supabase
+          .from('cls_attendance')
+          .insert({
+            session_id: roomInfo.id,
+            user_id: profile.id,
+            display_name: profile.display_name,
+            role: tok.isHost ? 'host' : 'student',
+          })
+          .then(() => {});
+
+        if (tok.isHost) send({ t: 'sr' });
+      } catch (e) {
+        const m = String(e?.message || e);
+        setError(
+          m === 'not-found'
+            ? 'الحصة دي مش موجودة أو خلصت.'
+            : m === 'ended'
+            ? 'الحصة دي اتقفلت.'
+            : 'مش عارفين ندخلك الحصة. جرّب تحدّث الصفحة.'
+        );
+        setConn('error');
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      try {
+        room.disconnect();
+      } catch (e) {}
+      Object.values(audioEls).forEach((el) => el.remove());
+      roomRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [roomName]);
+
+  // floaters cleanup
+  useEffect(() => {
+    if (!floaters.length) return;
+    const t = setTimeout(() => setFloaters((f) => f.slice(1)), 2600);
+    return () => clearTimeout(t);
+  }, [floaters]);
+
+  // timer
+  useEffect(() => {
+    if (conn !== 'connected') return;
+    const t = setInterval(() => setElapsed(Date.now() - startedRef.current), 1000);
+    return () => clearInterval(t);
+  }, [conn]);
+
+  // ask for a board snapshot when joining a board that already has content
+  useEffect(() => {
+    if (conn === 'connected') {
+      const id = setTimeout(() => send({ t: 'sr' }), 1200);
+      return () => clearTimeout(id);
+    }
+  }, [conn, send]);
+
+  /* ------------------------------ participants ------------------------------ */
+  const participants = useMemo(() => {
+    const room = roomRef.current;
+    if (!room) return [];
+    const list = [];
+    const push = (p, isLocal) => {
+      const meta = parseMeta(p.metadata);
+      const mic = p.getTrackPublication(Track.Source.Microphone);
+      const cam = p.getTrackPublication(Track.Source.Camera);
+      const screen = p.getTrackPublication(Track.Source.ScreenShare);
+      list.push({
+        identity: p.identity,
+        name: meta.name || p.name || p.identity,
+        host: !!meta.host,
+        isLocal,
+        micOn: !!mic?.track && !mic.isMuted,
+        camOn: !!cam?.track && !cam.isMuted,
+        screenOn: !!screen?.track && !screen.isMuted,
+        micPub: mic,
+        camPub: cam,
+        screenPub: screen,
+        volume: volumes[p.identity] ?? 1,
+        quality: p.connectionQuality,
+      });
+    };
+    push(room.localParticipant, true);
+    room.remoteParticipants.forEach((p) => push(p, false));
+    return list;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tick, volumes]);
+
+  const screenSharer = participants.find((p) => p.screenOn);
+  const me = participants.find((p) => p.isLocal);
+  const raisedCount = Object.values(hands).filter(Boolean).length;
+  const activePoll = useMemo(() => {
+    const open = Object.values(polls).filter((p) => !p.ended);
+    open.sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    return open[0] || null;
+  }, [polls]);
+
+  /* ------------------------------ actions ------------------------------ */
+  const toggleMic = async () => {
+    const lp = roomRef.current?.localParticipant;
+    if (!lp || micBusy) return;
+    const wantOn = !me?.micOn;
+    if (wantOn) {
+      setMicBusy(true);
+      const probe = await requestMic();
+      if (!probe.ok) {
+        setMicBusy(false);
+        setMediaIssue(deviceMessage(probe.reason));
+        return;
+      }
+    }
+    try {
+      await lp.setMicrophoneEnabled(wantOn);
+      setMediaIssue('');
+      setNeedsMicTap(false);
+    } catch (e) {
+      setMediaIssue(deviceMessage('denied'));
+    } finally {
+      setMicBusy(false);
+      force();
+    }
+  };
+
+  const toggleCam = async () => {
+    const lp = roomRef.current?.localParticipant;
+    if (!lp) return;
+    try {
+      await lp.setCameraEnabled(!me?.camOn);
+      setMediaIssue('');
+      force();
+    } catch (e) {
+      flash('مش قادرين نفتح الكاميرا — راجع إذن المتصفح', 'warn');
+    }
+  };
+
+  const toggleShare = async () => {
+    const lp = roomRef.current?.localParticipant;
+    if (!lp) return;
+    if (!canShareScreen()) {
+      setShareHint(true);
+      flash('مشاركة الشاشة محتاجة كمبيوتر — من الموبايل شارك الكاميرا', 'warn');
+      return;
+    }
+    try {
+      if (lp.isScreenShareEnabled) {
+        await lp.setScreenShareEnabled(false);
+      } else {
+        await lp.setScreenShareEnabled(true, { audio: true });
+        setStage('video');
+      }
+      force();
+    } catch (e) {
+      flash('مشاركة الشاشة اتلغت أو المتصفح مش سامح', 'warn');
+    }
+  };
+
+  const raiseHand = () => {
+    const up = !hands[roomRef.current?.localParticipant?.identity];
+    setHands((h) => ({ ...h, [roomRef.current.localParticipant.identity]: up }));
+    send({ t: 'h', up });
+  };
+
+  const hostMute = (identity) => {
+    send({ t: 'm', to: identity });
+    flash('بعتناله أمر الكتم');
+  };
+
+  const hostAskUnmute = (identity) => send({ t: 'au', to: identity });
+
+  const hostMuteAll = () => {
+    send({ t: 'ma' });
+    flash('كتمت كل المايكات');
+  };
+
+  const setVolume = (identity, v) => {
+    setVolumes((prev) => ({ ...prev, [identity]: v }));
+    const p = roomRef.current?.remoteParticipants.get(identity);
+    p?.audioTrackPublications?.forEach((pub) => pub.track?.setVolume?.(v));
+  };
+
+  const goStage = (v) => {
+    setStage(v);
+    setAnnotate(false);
+    send({ t: 'stage', v });
+  };
+
+  const sendReaction = (emoji) => {
+    send({ t: 'react', e: emoji, n: profile.display_name });
+    setFloaters((f) => [...f.slice(-14), { id: `${Date.now()}${Math.random()}`, e: emoji, n: profile.display_name }]);
+    setReactOpen(false);
+  };
+
+  const sendChat = (text) => {
+    const msg = {
+      t: 'c',
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      n: profile.display_name,
+      x: text,
+      ts: Date.now(),
+    };
+    send(msg);
+    setMessages((m) => [...m, { id: msg.id, name: msg.n, text: msg.x, ts: msg.ts, mine: true }]);
+  };
+
+  const createPoll = (q, options) => {
+    const id = `p${Date.now().toString(36)}`;
+    send({ t: 'p', id, q, o: options });
+    setPolls((p) => ({ ...p, [id]: { id, q, options, votes: {}, ended: false, createdAt: Date.now() } }));
+  };
+
+  const votePoll = (id, i) => {
+    send({ t: 'v', id, i });
+    const myId = roomRef.current?.localParticipant?.identity;
+    setPolls((p) => (p[id] ? { ...p, [id]: { ...p[id], votes: { ...p[id].votes, [myId]: i } } } : p));
+  };
+
+  const endPoll = (id) => {
+    send({ t: 'pe', id });
+    setPolls((p) => (p[id] ? { ...p, [id]: { ...p[id], ended: true } } : p));
+  };
+
+  const endClass = async () => {
+    if (!isHost) return;
+    send({ t: 'end' });
+    await supabase.from('cls_sessions').update({ status: 'ended', ended_at: new Date().toISOString() }).eq('room', roomName);
+    setTimeout(() => leave(), 400);
+  };
+
+  const leave = async () => {
+    const room = roomRef.current;
+    try {
+      await supabase
+        .from('cls_attendance')
+        .update({ left_at: new Date().toISOString() })
+        .eq('session_id', info?.id)
+        .eq('user_id', profile.id)
+        .is('left_at', null);
+    } catch (e) {}
+    try {
+      room?.disconnect();
+    } catch (e) {}
+    onLeave();
+  };
+
+  /* ------------------------------ board ------------------------------ */
+  const onStrokeStart = (stroke) => {
+    const withLayer = { ...stroke, layer: boardMode };
+    setStrokes((prev) => [...prev, withLayer]);
+    send({ t: 'd', s: withLayer });
+  };
+  const onStrokePoint = (s) => send({ t: 'd', s });
+  const onStrokeEnd = (s) => send({ t: 'd', s });
+  const undo = () => {
+    setStrokes((prev) => {
+      const idx = [...prev].reverse().findIndex((st) => (st.layer || 'board') === boardMode);
+      if (idx === -1) return prev;
+      const real = prev.length - 1 - idx;
+      return prev.filter((_, i) => i !== real);
+    });
+    send({ t: 'u', layer: boardMode });
+  };
+  const clearBoard = () => {
+    setStrokes((prev) => prev.filter((st) => (st.layer || 'board') !== boardMode));
+    send({ t: 'cl', layer: boardMode });
+  };
+
+  async function loadPdf(file, pageNum = 1) {
+    try {
+      const pdfjs = await import('pdfjs-dist');
+      const worker = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+      pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
+      let doc = pdfRef.current;
+      if (!doc || file) {
+        doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+        pdfRef.current = doc;
+      }
+      const page = await doc.getPage(pageNum);
+      const viewport = page.getViewport({ scale: 1.7 });
+      const canvas = document.createElement('canvas');
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.86));
+      const url = await uploadBoardImage(blob, info?.id || roomName);
+      const aspect = viewport.width / viewport.height;
+      setBoard({ bg: url, aspect, page: pageNum, pages: doc.numPages, name: file?.name || board.name });
+      setStrokes([]);
+      send({ t: 'bg', url, aspect, page: pageNum, pages: doc.numPages, name: file?.name || board.name });
+      send({ t: 'cl' });
+      goStage('board');
+      setBoardMode('doc');
+    } catch (e) {
+      flash('مش عارفين نفتح الملف ده — جرّب PDF تاني', 'warn');
+    }
+  }
+
+  async function changePage(dir) {
+    if (!pdfRef.current) return;
+    const next = Math.min(board.pages, Math.max(1, board.page + dir));
+    if (next === board.page) return;
+    await loadPdf(null, next);
+  }
+
+  /* ------------------------------ recording ------------------------------ */
+  async function toggleRecording() {
+    if (recording) {
+      recorderRef.current?.stop();
+      return;
+    }
+    try {
+      const room = roomRef.current;
+      const src =
+        screenSharer?.screenPub?.track ||
+        me?.camPub?.track ||
+        participants.find((p) => !p.isLocal && p.camOn)?.camPub?.track;
+      if (!src) {
+        flash('مفيش فيديو نتسجله — شارك الشاشة أو شغّل الكاميرا', 'warn');
+        return;
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+      const el = src.attach();
+      el.muted = true;
+      el.style.display = 'none';
+      document.body.appendChild(el);
+
+      const stream = canvas.captureStream(25);
+      const ac = new AudioContext();
+      const dest = ac.createMediaStreamDestination();
+      const add = (mst) => {
+        if (!mst) return;
+        try {
+          ac.createMediaStreamSource(new MediaStream([mst])).connect(dest);
+        } catch (e) {}
+      };
+      add(room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track?.mediaStreamTrack);
+      room.remoteParticipants.forEach((p) =>
+        p.audioTrackPublications.forEach((pub) => add(pub.track?.mediaStreamTrack))
+      );
+      dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
+
+      const rec = new MediaRecorder(stream, { mimeType: 'video/webm' });
+      const chunks = [];
+      rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
+      rec.onstop = () => {
+        const blob = new Blob(chunks, { type: 'video/webm' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `hessaty-${roomName}-${new Date().toISOString().slice(0, 16)}.webm`;
+        a.click();
+        src.detach(el);
+        el.remove();
+        ac.close().catch(() => {});
+        setRecording(false);
+        flash('التسجيل اتحفظ على جهازك');
+      };
+      const draw = () => {
+        if (rec.state !== 'recording') return;
+        const vw = el.videoWidth || 1280;
+        const vh = el.videoHeight || 720;
+        const scale = Math.min(canvas.width / vw, canvas.height / vh);
+        const w = vw * scale;
+        const h = vh * scale;
+        ctx.fillStyle = '#0A1512';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        try {
+          ctx.drawImage(el, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+        } catch (e) {}
+        requestAnimationFrame(draw);
+      };
+      rec.start(1000);
+      recorderRef.current = rec;
+      setRecording(true);
+      draw();
+      flash('بدأ التسجيل على جهازك');
+    } catch (e) {
+      setRecording(false);
+      flash('التسجيل مش متاح على المتصفح ده', 'warn');
+    }
+  }
+
+  /* ------------------------------ AI ------------------------------ */
+  function aiContext() {
+    const chat = messagesRef.current.slice(-14).map((m) => `${m.name}: ${m.text}`).join('\n');
+    const pollTxt = Object.values(pollsRef.current)
+      .map((p) => `سؤال: ${p.q} — الأصوات: ${p.options.map((o, i) => `${o}=${Object.values(p.votes || {}).filter((v) => v === i).length}`).join(', ')}`)
+      .join('\n');
+    return [
+      `الحصة: ${info?.title || ''}`,
+      `المدرّسة: ${profile.display_name}`,
+      `عدد الموجودين: ${participants.length}`,
+      chat ? `آخر كلام في الشات:\n${chat}` : '',
+      pollTxt ? `استفتاءات:\n${pollTxt}` : '',
+      board.name ? `ملف مفتوح على السبورة: ${board.name}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  async function askAi(text) {
+    const next = [...aiMessages, { role: 'user', content: text }];
+    setAiMessages(next);
+    setAiBusy(true);
+    try {
+      const answer = await askAssistant(
+        [
+          {
+            role: 'system',
+            content:
+              'انت "مساعد 7SA"، مساعد تعليمي مصري بيساعد المدرّسة وسط الحصة. ردّ بالعربي المصري، مختصر وعملي، وبشكل منظم. لو طلب منك أسئلة، اكتبها مرقّمة.',
+          },
+          ...next,
+        ],
+        aiContext()
+      );
+      setAiMessages([...next, { role: 'assistant', content: answer }]);
+    } catch (e) {
+      setAiMessages([...next, { role: 'assistant', content: 'معلش، المساعد مش متاح دلوقتي. جرّب تاني بعد لحظة.' }]);
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function summarize() {
+    setAiBusy(true);
+    setSummary('');
+    setSummarySaved(false);
+    try {
+      const answer = await askAssistant(
+        [
+          {
+            role: 'system',
+            content:
+              'انت مساعد تعليمي. اكتب ملخص حصة قصير بالعربي المصري في نقاط، بعده ٤ أسئلة مراجعة قصيرة، وآخر سطر: أهم نقطة الطلبة محتاجة تذاكرها.',
+          },
+          {
+            role: 'user',
+            content: `لخّص الحصة دي من البيانات المتاحة (شات، استفتاءات، عنوان الحصة). لو التفاصيل قليلة، اكتب ملخص عام عن الموضوع وأسئلة مراجعة مناسبة.\n\n${aiContext()}`,
+          },
+        ],
+        aiContext()
+      );
+      setSummary(answer);
+    } catch (e) {
+      setSummary('معلش، مش قادر أجهّز الملخص دلوقتي.');
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function saveSummary() {
+    if (!summary) return;
+    const { error: e } = await supabase.from('cls_notes').insert({
+      session_id: info?.id || null,
+      host_id: profile.id,
+      kind: 'summary',
+      title: info?.title || 'ملخص حصة',
+      body: summary,
+    });
+    if (!e) {
+      setSummarySaved(true);
+      flash('الملخص اتحفظ في حسابك');
+    }
+  }
+
+  /* ------------------------------ render ------------------------------ */
+  if (conn === 'connecting') {
+    return (
+      <div className="room-shell flex h-full flex-col items-center justify-center gap-4">
+        <Mark size={54} />
+        <div className="flex items-center gap-2 text-[14px] font-bold text-chalk/60">
+          <Loader2 size={16} className="animate-spin" /> بندخّلك الحصة…
+        </div>
+      </div>
+    );
+  }
+
+  if (conn === 'error' || conn === 'ended') {
+    return (
+      <div className="room-shell flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        <Mark size={54} />
+        <p className="text-[15px] font-bold text-chalk/80">
+          {conn === 'ended' ? 'الحصة دي اتقفلت.' : error || 'حصلت مشكلة.'}
+        </p>
+        <button className="btn-primary" onClick={leave}>
+          رجوع للرئيسية
+        </button>
+      </div>
+    );
+  }
+
+  const stageScreen = screenSharer && stage === 'video';
+  const boardVisible = stage === 'board' || (annotate && stageScreen);
+
+  return (
+    <div className="room-shell flex h-[100dvh] flex-col overflow-hidden">
+      {/* header */}
+      <header className="flex shrink-0 items-center gap-3 border-b border-white/10 px-3 py-2.5 md:px-5">
+        <Mark size={34} />
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <h1 className="truncate text-[14.5px] font-extrabold text-chalk/95">{info?.title || 'حصة'}</h1>
+            {isHost && <span className="chip !border-clay/30 !bg-clay/15 !text-clay-100">مدرّسة</span>}
+          </div>
+          <div className="mt-0.5 flex items-center gap-2 text-[11px] font-bold text-chalk/40">
+            <span className="inline-flex items-center gap-1">
+              <Radio size={11} className="text-clay" /> مباشر
+            </span>
+            <span className="tnum">{fmtDuration(elapsed)}</span>
+            <span>· {participants.length} موجودين</span>
+            {raisedCount > 0 && <span className="text-clay-200">· ✋ {raisedCount}</span>}
+          </div>
+        </div>
+        {isHost && (
+          <button className="room-btn !py-2 text-[12px]" onClick={() => setShowInvite(true)}>
+            <Copy size={13} /> كود الحصة
+          </button>
+        )}
+        <button className="room-btn room-btn-danger !py-2 text-[12px]" onClick={isHost ? endClass : leave}>
+          <PhoneOff size={13} /> {isHost ? 'اقفل الحصة' : 'خروج'}
+        </button>
+      </header>
+
+      <main className="flex min-h-0 flex-1 gap-2 p-2 md:gap-3 md:p-3">
+        {/* stage */}
+        <section className="relative flex min-h-0 min-w-0 flex-1 flex-col gap-2">
+          {(needsMicTap || mediaIssue) && (
+            <div className="room-panel flex shrink-0 items-center gap-3 px-3 py-2">
+              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-clay/20 text-clay-100">
+                <Mic size={15} />
+              </span>
+              <div className="min-w-0 flex-1">
+                <p className="text-[12.5px] font-bold text-chalk/85">
+                  {mediaIssue ? 'المايك مش شغال' : 'المايك مقفول — اضغط عشان تبدأ الكلام'}
+                </p>
+                {mediaIssue && <p className="mt-0.5 text-[11px] leading-relaxed text-chalk/50">{mediaIssue}</p>}
+              </div>
+              <button className="room-btn shrink-0 !py-2 text-[12px]" onClick={toggleMic} disabled={micBusy}>
+                {micBusy ? <Loader2 size={13} className="animate-spin" /> : <Mic size={13} />}
+                {mediaIssue ? 'جرّب تاني' : 'شغّل المايك'}
+              </button>
+              <button className="room-btn shrink-0 !p-2" onClick={() => { setNeedsMicTap(false); setMediaIssue(''); }} title="إخفاء">
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          {boardVisible ? (
+            <div className="relative min-h-0 flex-1">
+              {stageScreen ? (
+                <div className="relative h-full w-full overflow-hidden rounded-2xl border border-white/10 bg-black">
+                  <ScreenStage participant={screenSharer} />
+                  <div className="absolute inset-0">
+                    <Whiteboard
+                      overlay
+                      strokes={strokes.filter((st) => (st.layer || 'board') === boardMode)}
+                      onStrokeStart={onStrokeStart}
+                      onStrokePoint={onStrokePoint}
+                      onStrokeEnd={onStrokeEnd}
+                      canDraw={isHost}
+                      tool={tool}
+                      color={color}
+                      size={size}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <Whiteboard
+                  strokes={strokes.filter((st) => (st.layer || 'board') === boardMode)}
+                  onStrokeStart={onStrokeStart}
+                  onStrokePoint={onStrokePoint}
+                  onStrokeEnd={onStrokeEnd}
+                  canDraw={isHost}
+                  tool={tool}
+                  color={color}
+                  size={size}
+                  background={boardMode === 'doc' ? board.bg : null}
+                  contentAspect={boardMode === 'doc' ? board.aspect : null}
+                />
+              )}
+            </div>
+          ) : (
+            <VideoStage
+              participants={participants}
+              active={active}
+              screenSharer={screenSharer}
+              view={view}
+            />
+          )}
+
+          {activePoll && (
+            <PollOverlay poll={activePoll} myId={roomRef.current?.localParticipant?.identity} onVote={votePoll} isHost={isHost} />
+          )}
+
+          {/* board toolbar */}
+          {boardVisible && isHost && (
+            <div className="room-panel flex shrink-0 flex-wrap items-center gap-1.5 px-2 py-2">
+              <ToolBtn active={tool === 'pen'} onClick={() => setTool('pen')} title="قلم">
+                <PencilLine size={15} />
+              </ToolBtn>
+              <ToolBtn active={tool === 'eraser'} onClick={() => setTool('eraser')} title="ممحاة">
+                <Eraser size={15} />
+              </ToolBtn>
+              <div className="mx-1 flex items-center gap-1">
+                {['#D9603B', '#F4F1E6', '#6E9C8B', '#E4B363', '#8AB4F8'].map((c) => (
+                  <button
+                    key={c}
+                    onClick={() => {
+                      setColor(c);
+                      setTool('pen');
+                    }}
+                    className={`h-5 w-5 rounded-full border ${color === c ? 'border-white' : 'border-white/25'}`}
+                    style={{ background: c }}
+                    aria-label={`لون ${c}`}
+                  />
+                ))}
+              </div>
+              <input
+                type="range"
+                min="1"
+                max="10"
+                value={size}
+                onChange={(e) => setSize(Number(e.target.value))}
+                className="vol w-20"
+              />
+              <div className="mx-1 h-5 w-px bg-white/10" />
+              <div className="flex items-center rounded-lg border border-white/10 bg-white/[0.04] p-0.5">
+                <button
+                  onClick={() => setBoardMode('board')}
+                  className={`rounded-md px-2.5 py-1 text-[11.5px] font-bold transition ${
+                    boardMode === 'board' ? 'bg-white/15 text-white' : 'text-chalk/50'
+                  }`}
+                >
+                  السبورة
+                </button>
+                <button
+                  onClick={() => (board.bg ? setBoardMode('doc') : setShareHint(true))}
+                  className={`rounded-md px-2.5 py-1 text-[11.5px] font-bold transition ${
+                    boardMode === 'doc' ? 'bg-white/15 text-white' : 'text-chalk/50'
+                  }`}
+                >
+                  الملف
+                </button>
+              </div>
+              <ToolBtn onClick={undo} title="تراجع">
+                <ChevronRight size={15} />
+              </ToolBtn>
+              <ToolBtn onClick={clearBoard} title="امسح الكل">
+                <Trash2 size={15} />
+              </ToolBtn>
+              <div className="mx-1 h-5 w-px bg-white/10" />
+              <label className="room-btn cursor-pointer !py-1.5 text-[12px]">
+                <FileUp size={14} /> PDF
+                <input
+                  type="file"
+                  accept="application/pdf"
+                  className="hidden"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) loadPdf(f, 1);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              {board.pages > 0 && (
+                <div className="flex items-center gap-1">
+                  <ToolBtn onClick={() => changePage(-1)} title="صفحة قبل">
+                    <ChevronRight size={15} />
+                  </ToolBtn>
+                  <span className="tnum text-[11.5px] font-bold text-chalk/60">
+                    {board.page}/{board.pages}
+                  </span>
+                  <ToolBtn onClick={() => changePage(1)} title="صفحة بعد">
+                    <ChevronLeft size={15} />
+                  </ToolBtn>
+                </div>
+              )}
+              {screenSharer && (
+                <button
+                  className={`room-btn ml-auto !py-1.5 text-[12px] ${annotate ? 'room-btn-on' : ''}`}
+                  onClick={() => setAnnotate((a) => !a)}
+                >
+                  <PencilLine size={13} /> ارسم على الشاشة
+                </button>
+              )}
+              <button
+                className={`room-btn !py-1.5 text-[12px] ${stage === 'board' ? '' : 'ml-auto'}`}
+                onClick={() => goStage(stage === 'board' ? 'video' : 'board')}
+              >
+                {stage === 'board' ? 'رجّع الفيديو' : 'السبورة'}
+              </button>
+            </div>
+          )}
+
+          {/* thumbnails while board is open */}
+          {boardVisible && (
+            <div className="scroll-thin flex shrink-0 gap-1.5 overflow-x-auto pb-1">
+              {participants.map((p) => (
+                <div key={p.identity} className="relative h-[62px] w-[92px] shrink-0 overflow-hidden rounded-xl border border-white/10 bg-ink-800">
+                  {p.camOn ? (
+                    <CameraTile participant={p} small />
+                  ) : (
+                    <div className="flex h-full w-full items-center justify-center">
+                      <span
+                        className="flex h-7 w-7 items-center justify-center rounded-full text-[10px] font-bold text-white"
+                        style={{ background: avatarColor(p.name) }}
+                      >
+                        {initials(p.name)}
+                      </span>
+                    </div>
+                  )}
+                  <span className="absolute bottom-1 right-1 max-w-[80px] truncate rounded bg-black/60 px-1 text-[9px] font-bold text-white/85">
+                    {p.name}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* side panel */}
+        {panel && (
+          <aside className="room-panel fixed inset-x-0 bottom-0 z-30 flex h-[62%] flex-col overflow-hidden rounded-t-2xl md:static md:h-auto md:w-[330px] md:rounded-2xl">
+            <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-3 py-2.5">
+              <div className="flex items-center gap-2 text-[13px] font-extrabold text-chalk/80">
+                {panel === 'chat' && <><MessageSquare size={14} /> الشات</>}
+                {panel === 'people' && <><Users size={14} /> الموجودين</>}
+                {panel === 'polls' && <><BarChart3 size={14} /> استفتاءات</>}
+                {panel === 'ai' && <><Sparkles size={14} /> المساعد الذكي</>}
+              </div>
+              <button className="room-btn !p-1.5" onClick={() => setPanel(null)}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1">
+              {panel === 'chat' && <ChatPanel messages={messages} onSend={sendChat} />}
+              {panel === 'people' && (
+                <PeoplePanel
+                  participants={participants}
+                  isHost={isHost}
+                  hands={hands}
+                  onMute={hostMute}
+                  onVolume={setVolume}
+                  onAskUnmute={hostAskUnmute}
+                />
+              )}
+              {panel === 'polls' && (
+                <PollsPanel
+                  isHost={isHost}
+                  polls={polls}
+                  onCreate={createPoll}
+                  onVote={votePoll}
+                  onEnd={endPoll}
+                  myId={roomRef.current?.localParticipant?.identity}
+                />
+              )}
+              {panel === 'ai' && (
+                <AiPanel
+                  messages={aiMessages}
+                  onAsk={askAi}
+                  onSummarize={summarize}
+                  busy={aiBusy}
+                  summary={summary}
+                  onSaveSummary={saveSummary}
+                  saved={summarySaved}
+                />
+              )}
+            </div>
+          </aside>
+        )}
+      </main>
+
+      {/* controls */}
+      <footer className="shrink-0 border-t border-white/10 px-2 py-2.5 md:px-4">
+        <div className="mx-auto flex max-w-4xl flex-wrap items-center justify-center gap-1.5">
+          <CtrlBtn on={me?.micOn} onClick={toggleMic} title={me?.micOn ? 'اكتم المايك' : 'افتح المايك'}>
+            {me?.micOn ? <Mic size={17} /> : <MicOff size={17} />}
+          </CtrlBtn>
+          <CtrlBtn on={me?.camOn} onClick={toggleCam} title={me?.camOn ? 'اقفل الكاميرا' : 'شغّل الكاميرا'}>
+            {me?.camOn ? <Video size={17} /> : <VideoOff size={17} />}
+          </CtrlBtn>
+          {isHost && (
+            <CtrlBtn on={!!screenSharer && screenSharer.isLocal} onClick={toggleShare} title="مشاركة الشاشة">
+              {screenSharer?.isLocal ? <MonitorOff size={17} /> : <MonitorUp size={17} />}
+            </CtrlBtn>
+          )}
+          <CtrlBtn on={stage === 'board'} onClick={() => goStage(stage === 'board' ? 'video' : 'board')} title="السبورة">
+            <PencilLine size={17} />
+          </CtrlBtn>
+          {!isHost && (
+            <CtrlBtn on={!!hands[roomRef.current?.localParticipant?.identity]} onClick={raiseHand} title="ارفع يدك">
+              <Hand size={17} />
+            </CtrlBtn>
+          )}
+          <div className="relative">
+            <CtrlBtn on={reactOpen} onClick={() => setReactOpen((v) => !v)} title="تفاعل">
+              <Smile size={17} />
+            </CtrlBtn>
+            {reactOpen && (
+              <div className="absolute bottom-14 left-1/2 z-40 flex -translate-x-1/2 gap-1 rounded-2xl border border-white/10 bg-ink-800/95 p-2 shadow-lift backdrop-blur">
+                {['👍', '❤️', '😂', '👏', '🤔', '🔥'].map((e) => (
+                  <button
+                    key={e}
+                    onClick={() => sendReaction(e)}
+                    className="rounded-lg px-2 py-1 text-[19px] transition hover:bg-white/10 active:scale-90"
+                  >
+                    {e}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+          <CtrlBtn on={view === 'focus'} onClick={() => setView(view === 'grid' ? 'focus' : 'grid')} title={view === 'grid' ? 'عرض المتحدث' : 'عرض الشبكة'}>
+            {view === 'grid' ? <Maximize2 size={17} /> : <LayoutGrid size={17} />}
+          </CtrlBtn>
+          <CtrlBtn on={panel === 'chat'} onClick={() => setPanel(panel === 'chat' ? null : 'chat')} title="الشات">
+            <MessageSquare size={17} />
+          </CtrlBtn>
+          <CtrlBtn on={panel === 'people'} onClick={() => setPanel(panel === 'people' ? null : 'people')} title="الموجودين">
+            <Users size={17} />
+          </CtrlBtn>
+          {isHost && (
+            <>
+              <CtrlBtn on={panel === 'polls'} onClick={() => setPanel(panel === 'polls' ? null : 'polls')} title="استفتاء">
+                <BarChart3 size={17} />
+              </CtrlBtn>
+              <CtrlBtn on={panel === 'ai'} onClick={() => setPanel(panel === 'ai' ? null : 'ai')} title="المساعد الذكي">
+                <Sparkles size={17} />
+              </CtrlBtn>
+              <CtrlBtn on={false} onClick={hostMuteAll} title="اكتم الكل">
+                <MicOff size={17} className="text-red-200" />
+              </CtrlBtn>
+              <CtrlBtn on={recording} onClick={toggleRecording} title="تسجيل الحصة">
+                {recording ? <Square size={16} /> : <Disc size={17} />}
+              </CtrlBtn>
+            </>
+          )}
+        </div>
+      </footer>
+
+      {/* invite modal */}
+      {showInvite && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-5" onClick={() => setShowInvite(false)}>
+          <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-ink-800 p-6 text-center" onClick={(e) => e.stopPropagation()}>
+            <h3 className="text-[15px] font-extrabold text-chalk">كود الحصة</h3>
+            <p className="mt-1 text-[12px] text-chalk/50">ابعت الكود ده للطلبة، يدخلوا بيه من الرئيسية.</p>
+            <div className="mt-4 flex items-center justify-center gap-2">
+              <span className="tnum rounded-xl border border-white/15 bg-white/[0.06] px-5 py-3 text-[26px] font-extrabold tracking-[0.25em] text-chalk">
+                {info?.join_code || '—'}
+              </span>
+            </div>
+            <button
+              className="room-btn mt-4 w-full justify-center !py-2.5"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(info?.join_code || '');
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1500);
+                } catch (e) {}
+              }}
+            >
+              {copied ? <><Check size={14} /> اتنسخ</> : <><Copy size={14} /> انسخ الكود</>}
+            </button>
+            <button className="mt-2 w-full text-[12px] font-bold text-chalk/40 hover:text-chalk/70" onClick={() => setShowInvite(false)}>
+              قفل
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* reactions */}
+      <div className="pointer-events-none fixed bottom-28 left-1/2 z-40 flex -translate-x-1/2 flex-col items-center gap-1">
+        {floaters.map((f) => (
+          <div key={f.id} className="animate-fadeUp rounded-full bg-black/40 px-3 py-1 text-[15px] backdrop-blur">
+            <span className="ml-1">{f.e}</span>
+            <span className="text-[10px] font-bold text-white/60">{f.n}</span>
+          </div>
+        ))}
+      </div>
+
+      {/* toast */}
+      {toast && (
+        <div className="pointer-events-none fixed bottom-24 left-1/2 z-50 -translate-x-1/2 animate-fadeUp">
+          <div className={`rounded-xl px-4 py-2.5 text-[12.5px] font-bold shadow-lift ${toast.kind === 'warn' ? 'bg-clay text-white' : 'bg-chalk text-ink'}`}>
+            {toast.msg}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------ bits ------------------------------ */
+function CtrlBtn({ on, onClick, title, children }) {
+  return (
+    <button
+      onClick={onClick}
+      title={title}
+      className={`room-btn !h-11 !w-11 !p-0 ${on ? 'room-btn-on' : ''}`}
+      aria-label={title}
+    >
+      {children}
+    </button>
+  );
+}
+
+function ToolBtn({ active, onClick, title, children }) {
+  return (
+    <button onClick={onClick} title={title} className={`room-btn !p-1.5 ${active ? 'room-btn-on' : ''}`} aria-label={title}>
+      {children}
+    </button>
+  );
+}
+
+function CameraTile({ participant, small }) {
+  const ref = useRef(null);
+  const pub = participant.camPub;
+  const track = pub?.track;
+  const sid = track?.sid;
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !track) return;
+    track.attach(el);
+    return () => {
+      try {
+        track.detach(el);
+      } catch (e) {}
+    };
+  }, [sid]);
+
+  return <video ref={ref} autoPlay playsInline muted={participant.isLocal} className="h-full w-full object-cover" />;
+}
+
+function ScreenStage({ participant }) {
+  const ref = useRef(null);
+  const track = participant?.screenPub?.track;
+  const sid = track?.sid;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || !track) return;
+    track.attach(el);
+    return () => {
+      try {
+        track.detach(el);
+      } catch (e) {}
+    };
+  }, [sid]);
+  return <video ref={ref} autoPlay playsInline muted={participant?.isLocal} className="h-full w-full object-contain" />;
+}
+
+function PollOverlay({ poll, myId, onVote, isHost }) {
+  if (!poll) return null;
+  const total = Object.keys(poll.votes || {}).length;
+  const mine = poll.votes?.[myId];
+  return (
+    <div className="pointer-events-none absolute inset-x-2 bottom-2 z-20 flex justify-center">
+      <div className="pointer-events-auto w-full max-w-md rounded-2xl border border-white/15 bg-ink-800/95 p-3 shadow-lift backdrop-blur">
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="flex items-center gap-1.5 text-[11.5px] font-extrabold text-chalk/60">
+            <BarChart3 size={12} /> استفتاء
+          </span>
+          <span className="tnum text-[10.5px] text-chalk/35">{total} صوت</span>
+        </div>
+        <p className="mb-2 text-[13.5px] font-bold text-chalk/95">{poll.q}</p>
+        <div className="space-y-1.5">
+          {poll.options.map((o, i) => {
+            const votes = Object.values(poll.votes || {}).filter((v) => v === i).length;
+            const pct = total ? Math.round((votes / total) * 100) : 0;
+            return (
+              <button
+                key={i}
+                onClick={() => onVote(poll.id, i)}
+                className={`relative w-full overflow-hidden rounded-lg border px-3 py-2 text-right text-[12.5px] transition ${
+                  mine === i ? 'border-sage/60 text-white' : 'border-white/12 text-chalk/80 hover:border-white/30'
+                }`}
+              >
+                <span className="absolute inset-y-0 right-0 bg-sage/20 transition-all" style={{ width: `${pct}%` }} />
+                <span className="relative flex items-center justify-between">
+                  <span className="flex items-center gap-1.5">
+                    {mine === i && <Check size={11} className="text-sage-200" />}
+                    {o}
+                  </span>
+                  <span className="tnum text-[10.5px] text-chalk/45">{pct}%</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function VideoStage({ participants, active, screenSharer, view }) {
+  const speaking = (p) => active.includes(p.identity) && p.micOn;
+  const host = participants.find((p) => p.host);
+  const main =
+    screenSharer ||
+    participants.find((p) => speaking(p)) ||
+    host ||
+    participants.find((p) => !p.isLocal && p.camOn) ||
+    participants[0];
+  const rest = participants.filter((p) => p !== main);
+
+  if (view === 'grid' && !screenSharer) {
+    const count = participants.length;
+    const cols = count <= 1 ? 1 : count <= 4 ? 2 : count <= 9 ? 3 : 4;
+    return (
+      <div
+        className="grid min-h-0 flex-1 gap-2"
+        style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`, gridAutoRows: 'minmax(0, 1fr)' }}
+      >
+        {participants.map((p) => (
+          <div key={p.identity} className={`tile ${speaking(p) ? 'speaking-ring' : ''}`}>
+            {p.camOn ? (
+              <CameraTile participant={p} />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center">
+                <span
+                  className="flex h-14 w-14 items-center justify-center rounded-full text-[17px] font-bold text-white md:h-16 md:w-16"
+                  style={{ background: avatarColor(p.name) }}
+                >
+                  {initials(p.name)}
+                </span>
+              </div>
+            )}
+            <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2">
+              <span className="tile-badge max-w-[70%] truncate">
+                {p.host && <Crown size={10} className="text-clay-200" />}
+                {p.name}
+                {p.isLocal && ' (أنا)'}
+              </span>
+              <span className="tile-badge">
+                {p.micOn ? <Mic size={10} className="text-sage-200" /> : <MicOff size={10} className="text-red-300" />}
+              </span>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-2">
+      <div className={`tile relative flex-1 ${main && speaking(main) ? 'speaking-ring' : ''}`}>
+        {!main ? (
+          <div className="flex h-full w-full items-center justify-center text-[13px] text-chalk/40">مستنيين حد يدخل…</div>
+        ) : screenSharer ? (
+          <ScreenStage participant={main} />
+        ) : main.camOn ? (
+          <CameraTile participant={main} />
+        ) : (
+          <div className="flex h-full w-full items-center justify-center">
+            <span
+              className="flex h-20 w-20 items-center justify-center rounded-full text-[24px] font-bold text-white md:h-24 md:w-24 md:text-[28px]"
+              style={{ background: avatarColor(main.name) }}
+            >
+              {initials(main.name)}
+            </span>
+          </div>
+        )}
+        {main && (
+          <div className="absolute inset-x-2 bottom-2 flex items-center justify-between gap-2">
+            <span className="tile-badge max-w-[70%] truncate">
+              {screenSharer ? <MonitorUp size={10} className="text-sage-200" /> : null}
+              {main.host && <Crown size={10} className="text-clay-200" />}
+              {main.name}
+              {main.isLocal && ' (أنا)'}
+            </span>
+            <span className="tile-badge">
+              {main.micOn ? <Mic size={10} className="text-sage-200" /> : <MicOff size={10} className="text-red-300" />}
+            </span>
+          </div>
+        )}
+        {main && speaking(main) && (
+          <span className="absolute right-2 top-2 flex items-center gap-1 rounded-lg bg-sage/90 px-1.5 py-0.5 text-[10px] font-bold text-ink">
+            <span className="flex gap-[2px]">
+              <i className="h-2 w-[2px] animate-pulse bg-ink" />
+              <i className="h-3 w-[2px] animate-pulse bg-ink" style={{ animationDelay: '120ms' }} />
+              <i className="h-2 w-[2px] animate-pulse bg-ink" style={{ animationDelay: '240ms' }} />
+            </span>
+            بيتكلم
+          </span>
+        )}
+      </div>
+
+      {rest.length > 0 && (
+        <div className="scroll-thin flex shrink-0 justify-end gap-1.5 overflow-x-auto pb-1">
+          {rest.map((p) => (
+            <div
+              key={p.identity}
+              className={`relative h-[72px] w-[112px] shrink-0 overflow-hidden rounded-xl border bg-ink-800 ${
+                speaking(p) ? 'border-sage ring-1 ring-sage/50' : 'border-white/10'
+              }`}
+            >
+              {p.camOn ? (
+                <CameraTile participant={p} small />
+              ) : (
+                <div className="flex h-full w-full items-center justify-center">
+                  <span
+                    className="flex h-7 w-7 items-center justify-center rounded-full text-[10px] font-bold text-white"
+                    style={{ background: avatarColor(p.name) }}
+                  >
+                    {initials(p.name)}
+                  </span>
+                </div>
+              )}
+              <div className="absolute inset-x-1 bottom-1 flex items-center justify-between gap-1">
+                <span className="max-w-[76px] truncate rounded bg-black/60 px-1 text-[9px] font-bold text-white/90">
+                  {p.name}
+                </span>
+                {p.micOn ? (
+                  <Mic size={10} className={speaking(p) ? 'text-sage-200' : 'text-white/45'} />
+                ) : (
+                  <MicOff size={10} className="text-red-300/80" />
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
