@@ -105,11 +105,20 @@ public class MainActivity extends Activity {
                 // the storage access framework picker is the one that always resolves
                 try {
                     startActivityForResult(chooser, REQ_FILE);
+                    return true;
                 } catch (Exception e) {
-                    fileCallback = null;
-                    return false;
+                    // some phones cannot resolve a PDF-typed picker; fall back to any file
+                    Intent any = new Intent(Intent.ACTION_GET_CONTENT);
+                    any.addCategory(Intent.CATEGORY_OPENABLE);
+                    any.setType("*/*");
+                    try {
+                        startActivityForResult(Intent.createChooser(any, "اختار ملف"), REQ_FILE);
+                        return true;
+                    } catch (Exception e2) {
+                        fileCallback = null;
+                        return false;
+                    }
                 }
-                return true;
             }
         });
 

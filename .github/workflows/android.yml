@@ -39,8 +39,8 @@ jobs:
 
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.2
-          name: 7SA — تطبيق الأندرويد 1.0.2
+          tag_name: v1.0.3
+          name: 7SA — تطبيق الأندرويد 1.0.3
           body: |
             تطبيق 7SA للأندرويد (يحمّل نفس الموقع: https://hessaty-class.pages.dev).
 
