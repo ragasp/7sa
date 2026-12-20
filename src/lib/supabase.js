@@ -36,10 +36,11 @@ export async function getRoomToken(room) {
 export async function askAssistant(messages, context) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 25000);
+  const auth = await authHeader();
   const res = await fetch('/api/ai', {
     method: 'POST',
     signal: ctrl.signal,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { ...auth, 'Content-Type': 'application/json' },
     body: JSON.stringify({ messages, context }),
   });
   const body = await res.json().catch(() => ({}));

@@ -203,7 +203,11 @@ export default function Dashboard({ profile, onProfile, onEnterRoom }) {
     const { data, error } = await supabase.rpc('cls_claim_host', { p_code: hostCode.trim() });
     setClaiming(false);
     if (error || !data?.ok) {
-      setClaimErr('الكود غلط. راجعه تاني.');
+      setClaimErr(
+        data?.error === 'too_many'
+          ? 'جرّبت كتير. استنى ربع ساعة وجرّب تاني.'
+          : 'الكود غلط. راجعه تاني.'
+      );
       return;
     }
     setHostCode('');

@@ -47,6 +47,18 @@ export async function onRequestPost({ request, env }) {
     const useKb = body.kb !== false;
 
     if (!messages.length) return json({ error: 'empty' }, 400);
+
+    // only signed-in 7SA users may spend the AI quota
+    const jwt = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+    if (!jwt) return json({ error: 'unauthorized' }, 401);
+    if (!env.SUPABASE_URL || !env.SUPABASE_ANON_KEY) return json({ error: 'auth-unavailable' }, 503);
+    const who = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+      headers: { apikey: env.SUPABASE_ANON_KEY, Authorization: `Bearer ${jwt}` },
+    });
+    if (!who.ok) return json({ error: 'unauthorized' }, 401);
+    const account = await who.json().catch(() => null);
+    if (!account?.id) return json({ error: 'unauthorized' }, 401);
+
     if (!env.AI) return json({ error: 'ai-unavailable' }, 503);
 
     const clean = messages

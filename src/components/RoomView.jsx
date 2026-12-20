@@ -780,7 +780,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
       pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
       let doc = pdfRef.current;
       if (!doc || file) {
-        doc = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+        doc = await pdfjs.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
         pdfRef.current = doc;
       }
       const page = await doc.getPage(pageNum);
