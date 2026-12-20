@@ -10,4 +10,7 @@
   Cache-Control: no-cache, no-store, must-revalidate
 
 /index.html
-  Cache-Control: no-cache, must-revalidate
+  Cache-Control: no-store, must-revalidate
+
+/
+  Cache-Control: no-store, must-revalidate

@@ -1002,31 +1002,6 @@ export default function RoomView({ roomName, profile, onLeave }) {
   }
 
   /* ------------------------------ render ------------------------------ */
-  if (conn === 'connecting') {
-    return (
-      <div className="room-shell flex h-full flex-col items-center justify-center gap-4">
-        <Mark size={54} />
-        <div className="flex items-center gap-2 text-[14px] font-bold text-chalk/60">
-          <Loader2 size={16} className="animate-spin" /> بندخّلك الحصة…
-        </div>
-      </div>
-    );
-  }
-
-  if (conn === 'error' || conn === 'ended') {
-    return (
-      <div className="room-shell flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
-        <Mark size={54} />
-        <p className="text-[15px] font-bold text-chalk/80">
-          {conn === 'ended' ? 'الحصة دي اتقفلت.' : error || 'حصلت مشكلة.'}
-        </p>
-        <button className="btn-primary" onClick={leave}>
-          رجوع للرئيسية
-        </button>
-      </div>
-    );
-  }
-
   /* --------------------- ping + data used --------------------- */
   useEffect(() => {
     if (conn !== 'connected') return undefined;
@@ -1068,6 +1043,31 @@ export default function RoomView({ roomName, profile, onLeave }) {
       clearInterval(id);
     };
   }, [conn]);
+
+  if (conn === 'connecting') {
+    return (
+      <div className="room-shell flex h-full flex-col items-center justify-center gap-4">
+        <Mark size={54} />
+        <div className="flex items-center gap-2 text-[14px] font-bold text-chalk/60">
+          <Loader2 size={16} className="animate-spin" /> بندخّلك الحصة…
+        </div>
+      </div>
+    );
+  }
+
+  if (conn === 'error' || conn === 'ended') {
+    return (
+      <div className="room-shell flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
+        <Mark size={54} />
+        <p className="text-[15px] font-bold text-chalk/80">
+          {conn === 'ended' ? 'الحصة دي اتقفلت.' : error || 'حصلت مشكلة.'}
+        </p>
+        <button className="btn-primary" onClick={leave}>
+          رجوع للرئيسية
+        </button>
+      </div>
+    );
+  }
 
   const pingHex = net.ping == null ? '#7c8b84' : net.ping < 120 ? '#6E9C8B' : net.ping < 250 ? '#D9603B' : '#C0442F';
 

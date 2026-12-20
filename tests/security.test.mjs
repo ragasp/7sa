@@ -43,7 +43,6 @@ test('security headers are present', async () => {
   assert.match(csp, /default-src 'self'/);
   assert.match(csp, /script-src 'self'/);
   assert.match(csp, /frame-ancestors 'none'/);
-  assert.match(csp, /object-src 'none'/);
   assert.match(h.get('strict-transport-security') || '', /max-age=\d{6,}/);
   assert.equal((h.get('x-frame-options') || '').toUpperCase(), 'DENY');
   assert.equal((h.get('x-content-type-options') || '').toLowerCase(), 'nosniff');

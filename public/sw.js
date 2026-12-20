@@ -1,5 +1,5 @@
 /* حصتي — service worker (shell only, never caches API or media) */
-const CACHE = '7sa-v3';
+const CACHE = '7sa-v4';
 
 self.addEventListener('install', (e) => {
   self.skipWaiting();
@@ -19,15 +19,9 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/api/')) return;
 
   if (req.mode === 'navigate') {
-    event.respondWith(
-      fetch(req, { cache: 'no-store' })
-        .then((res) => {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put('/', copy)).catch(() => {});
-          return res;
-        })
-        .catch(() => caches.match('/').then((r) => r || fetch(req)))
-    );
+    // The HTML shell is never cached: it names the current hashed bundle, and a
+    // stale shell would point at a file the next deploy removed (blank screen).
+    event.respondWith(fetch(req, { cache: 'no-store' }));
     return;
   }
 
