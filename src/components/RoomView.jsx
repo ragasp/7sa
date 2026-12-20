@@ -5,6 +5,7 @@ import {
   Track,
   ConnectionState,
   VideoPresets,
+  AudioPresets,
 } from 'livekit-client';
 import {
   Mic,
@@ -41,7 +42,7 @@ import {
 import Whiteboard from './Whiteboard';
 import { ChatPanel, PeoplePanel, PollsPanel, AiPanel } from './Panels';
 import { supabase, getRoomToken, LIVEKIT_URL, askAssistant, uploadBoardImage, uploadRecording } from '../lib/supabase';
-import { fmtDuration, initials, avatarColor } from '../lib/format';
+import { fmtDuration, initials, avatarColor, fmtData } from '../lib/format';
 import { requestMic, acquireMicStream, stopStream, deviceMessage, canShareScreen } from '../lib/media';
 import { Mark } from './Brand';
 
@@ -101,6 +102,20 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const [shareHint, setShareHint] = useState(false);
   const [boardMode, setBoardMode] = useState('board');
 
+  // host economy toggles (kept between sessions) + live network readout
+  const readFlag = (k) => {
+    try {
+      return localStorage.getItem(k) === '1';
+    } catch (e) {
+      return false;
+    }
+  };
+  const [econScreen, setEconScreen] = useState(() => readFlag('7sa.econ.screen'));
+  const [econAudio, setEconAudio] = useState(() => readFlag('7sa.econ.audio'));
+  const econScreenRef = useRef(econScreen);
+  const econAudioRef = useRef(econAudio);
+  const [net, setNet] = useState({ ping: null, sent: 0, recv: 0 });
+
   const strokesRef = useRef([]);
   const volumesRef = useRef({});
   const messagesRef = useRef([]);
@@ -114,6 +129,14 @@ export default function RoomView({ roomName, profile, onLeave }) {
   useEffect(() => {
     isHostRef.current = isHost;
   }, [isHost]);
+
+  useEffect(() => {
+    econScreenRef.current = econScreen;
+  }, [econScreen]);
+
+  useEffect(() => {
+    econAudioRef.current = econAudio;
+  }, [econAudio]);
 
   useEffect(() => {
     strokesRef.current = strokes;
@@ -515,7 +538,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
         // drop any older mic publication first, so the room never carries two copies
         const oldPub = lp.getTrackPublication(Track.Source.Microphone);
         if (oldPub?.track) await lp.unpublishTrack(oldPub.track, true).catch(() => {});
-        await lp.publishTrack(got.track, { source: Track.Source.Microphone, name: 'mic' });
+        await lp.publishTrack(got.track, micPublishOptions());
         setMediaIssue('');
         setNeedsMicTap(false);
       } else {
@@ -535,6 +558,62 @@ export default function RoomView({ roomName, profile, onLeave }) {
     }
   };
 
+  // what goes on air for the mic: 48 kbps by default, 24 kbps in economy mode
+  const micPublishOptions = () => ({
+    source: Track.Source.Microphone,
+    name: 'mic',
+    ...(econAudioRef.current ? { audioPreset: AudioPresets.speech } : {}),
+  });
+
+  // screen share: 1080p / 15 fps / 2.5 Mbps by default, 720p / 5 fps / 600 kbps in economy mode
+  const startShare = async (lp) => {
+    if (econScreenRef.current) {
+      await lp.setScreenShareEnabled(
+        true,
+        { audio: true, resolution: { width: 1280, height: 720, frameRate: 5 } },
+        { screenShareEncoding: { maxBitrate: 600000, maxFramerate: 5 } }
+      );
+    } else {
+      await lp.setScreenShareEnabled(true, { audio: true });
+    }
+  };
+
+  const toggleEcon = async (which) => {
+    const lp = roomRef.current?.localParticipant;
+    if (which === 'screen') {
+      const on = !econScreenRef.current;
+      econScreenRef.current = on;
+      setEconScreen(on);
+      try {
+        localStorage.setItem('7sa.econ.screen', on ? '1' : '0');
+      } catch (e) {}
+      if (lp?.isScreenShareEnabled) {
+        try {
+          await lp.setScreenShareEnabled(false);
+          await startShare(lp);
+        } catch (e) {}
+      }
+      flash(on ? 'جودة الشاشة: اقتصادية' : 'جودة الشاشة: عالية');
+    } else {
+      const on = !econAudioRef.current;
+      econAudioRef.current = on;
+      setEconAudio(on);
+      try {
+        localStorage.setItem('7sa.econ.audio', on ? '1' : '0');
+      } catch (e) {}
+      const pub = lp?.getTrackPublication(Track.Source.Microphone);
+      const track = micStreamRef.current?.getAudioTracks?.()[0];
+      if (pub?.track && track) {
+        try {
+          await lp.unpublishTrack(pub.track, false);
+          await lp.publishTrack(track, micPublishOptions());
+        } catch (e) {}
+      }
+      flash(on ? 'الصوت: اقتصادي' : 'الصوت: جودة عالية');
+    }
+    force();
+  };
+
   const toggleShare = async () => {
     const lp = roomRef.current?.localParticipant;
     if (!lp) return;
@@ -546,7 +625,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
       if (lp.isScreenShareEnabled) {
         await lp.setScreenShareEnabled(false);
       } else {
-        await lp.setScreenShareEnabled(true, { audio: true });
+        await startShare(lp);
         setStage('video');
       }
       force();
@@ -948,6 +1027,50 @@ export default function RoomView({ roomName, profile, onLeave }) {
     );
   }
 
+  /* --------------------- ping + data used --------------------- */
+  useEffect(() => {
+    if (conn !== 'connected') return undefined;
+    let alive = true;
+    const read = async () => {
+      const pm = roomRef.current?.engine?.pcManager;
+      const pcs = [pm?.publisher?.pc, pm?.subscriber?.pc].filter(Boolean);
+      if (!pcs.length) return;
+      let sent = 0;
+      let recv = 0;
+      let ping = null;
+      for (const pc of pcs) {
+        let report;
+        try {
+          report = await pc.getStats();
+        } catch (e) {
+          continue;
+        }
+        const pairs = [];
+        report.forEach((st) => {
+          if (st.type === 'outbound-rtp' && Number.isFinite(st.bytesSent)) sent += st.bytesSent;
+          if (st.type === 'inbound-rtp' && Number.isFinite(st.bytesReceived)) recv += st.bytesReceived;
+          if (st.type === 'candidate-pair') pairs.push(st);
+        });
+        pairs.forEach((p) => {
+          const rtt = p.currentRoundTripTime;
+          if (p.state === 'succeeded' && p.nominated && Number.isFinite(rtt)) {
+            const ms = Math.round(rtt * 1000);
+            if (ping === null || ms < ping) ping = ms;
+          }
+        });
+      }
+      if (alive) setNet({ ping, sent, recv });
+    };
+    read();
+    const id = setInterval(read, 2000);
+    return () => {
+      alive = false;
+      clearInterval(id);
+    };
+  }, [conn]);
+
+  const pingHex = net.ping == null ? '#7c8b84' : net.ping < 120 ? '#6E9C8B' : net.ping < 250 ? '#D9603B' : '#C0442F';
+
   const stageScreen = screenSharer && stage === 'video';
   const boardVisible = stage === 'board' || (annotate && stageScreen);
 
@@ -970,6 +1093,17 @@ export default function RoomView({ roomName, profile, onLeave }) {
             {raisedCount > 0 && <span className="text-clay-200">· ✋ {raisedCount}</span>}
           </div>
         </div>
+        {isHost && (
+          <div
+            className="hidden shrink-0 items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[11px] font-extrabold text-chalk/70 sm:flex"
+            title={`رفع ${fmtData(net.sent)} · تنزيل ${fmtData(net.recv)}`}
+          >
+            <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: pingHex }} />
+            <span className="tnum">{net.ping != null ? `${net.ping}ms` : '—'}</span>
+            <span className="text-chalk/25">·</span>
+            <span className="tnum">{fmtData(net.sent + net.recv)}</span>
+          </div>
+        )}
         {isHost && (
           <button className="room-btn !py-2 text-[12px]" onClick={() => setShowInvite(true)}>
             <Copy size={13} /> كود الحصة
@@ -1105,9 +1239,40 @@ export default function RoomView({ roomName, profile, onLeave }) {
                 <button className="room-btn !py-2 text-[12px]" onClick={hostMuteAll}>
                   <MicOff size={13} /> اكتم الكل
                 </button>
+                <button
+                  className={`room-btn !py-2 text-[12px] ${econScreen ? 'room-btn-on' : ''}`}
+                  onClick={() => toggleEcon('screen')}
+                >
+                  <MonitorUp size={13} /> شاشة اقتصادية {econScreen ? 'شغالة' : 'مقفولة'}
+                </button>
+                <button
+                  className={`room-btn !py-2 text-[12px] ${econAudio ? 'room-btn-on' : ''}`}
+                  onClick={() => toggleEcon('audio')}
+                >
+                  <Mic size={13} /> صوت اقتصادي {econAudio ? 'شغال' : 'مقفول'}
+                </button>
                 <button className="room-btn !py-2 text-[12px]" onClick={() => setDockOpen(false)}>
                   <Check size={13} /> تمام
                 </button>
+              </div>
+
+              <div className="mt-2 rounded-xl border border-white/10 bg-white/[0.03] p-2">
+                <div className="mb-1 flex items-center justify-between">
+                  <span className="text-[11.5px] font-bold text-chalk/60">الشبكة والباقة</span>
+                  <span className="inline-flex items-center gap-1.5 text-[11.5px] font-extrabold text-chalk/80">
+                    <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: pingHex }} />
+                    <span className="tnum">{net.ping != null ? `${net.ping}ms` : '—'}</span>
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] font-bold text-chalk/65">
+                  <span className="tnum">رفع {fmtData(net.sent)}</span>
+                  <span className="tnum">تنزيل {fmtData(net.recv)}</span>
+                  <span className="tnum font-extrabold text-clay-100">الإجمالي {fmtData(net.sent + net.recv)}</span>
+                </div>
+                <p className="mt-1 text-[10.5px] leading-relaxed text-chalk/50">
+                  {econScreen ? 'الشاشة: 720p · 5 إطار · حتى 600 كيلوبت' : 'الشاشة: 1080p · 15 إطار · حتى 2.5 ميجابت'} ·{' '}
+                  {econAudio ? 'الصوت: 24 كيلوبت' : 'الصوت: 48 كيلوبت'}
+                </p>
               </div>
 
               {waitingRoom && (

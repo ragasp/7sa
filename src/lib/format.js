@@ -54,3 +54,12 @@ export function randomId(len = 12) {
   for (let i = 0; i < len; i++) out += alphabet[buf[i] % alphabet.length];
   return out;
 }
+
+export function fmtData(bytes) {
+  const b = Number(bytes) || 0;
+  if (b <= 0) return '0 ميجا';
+  const mb = b / (1024 * 1024);
+  if (mb < 1) return `${Math.max(1, Math.round(b / 1024))} كيلو`;
+  if (mb < 1024) return `${mb.toFixed(mb < 10 ? 1 : 0)} ميجا`;
+  return `${(mb / 1024).toFixed(2)} جيجا`;
+}
