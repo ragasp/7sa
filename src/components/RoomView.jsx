@@ -35,11 +35,12 @@ import {
   Maximize2,
   LayoutGrid,
   Smile,
+  Settings2,
   Volume2,
 } from 'lucide-react';
 import Whiteboard from './Whiteboard';
 import { ChatPanel, PeoplePanel, PollsPanel, AiPanel } from './Panels';
-import { supabase, getRoomToken, LIVEKIT_URL, askAssistant, uploadBoardImage } from '../lib/supabase';
+import { supabase, getRoomToken, LIVEKIT_URL, askAssistant, uploadBoardImage, uploadRecording } from '../lib/supabase';
 import { fmtDuration, initials, avatarColor } from '../lib/format';
 import { requestMic, acquireMicStream, stopStream, deviceMessage, canShareScreen } from '../lib/media';
 import { Mark } from './Brand';
@@ -89,6 +90,12 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const [mediaIssue, setMediaIssue] = useState('');
   const [needsMicTap, setNeedsMicTap] = useState(false);
   const [soundBlocked, setSoundBlocked] = useState(false);
+  const [waiting, setWaiting] = useState(false);
+  const [waitingRoom, setWaitingRoom] = useState(false);
+  const [waitingList, setWaitingList] = useState([]);
+  const [dockOpen, setDockOpen] = useState(false);
+  const [recUrl, setRecUrl] = useState('');
+  const [admitted, setAdmitted] = useState([]);
   const micStreamRef = useRef(null);
   const [micBusy, setMicBusy] = useState(false);
   const [shareHint, setShareHint] = useState(false);
@@ -102,10 +109,12 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const recorderRef = useRef(null);
   const startedRef = useRef(Date.now());
   const isHostRef = useRef(false);
+  const muteLocalMicRef = useRef(null);
 
   useEffect(() => {
     isHostRef.current = isHost;
   }, [isHost]);
+
   useEffect(() => {
     strokesRef.current = strokes;
   }, [strokes]);
@@ -233,14 +242,26 @@ export default function RoomView({ roomName, profile, onLeave }) {
           break;
         case 'm':
           if (msg.to === room.localParticipant.identity) {
-            room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+            muteLocalMicRef.current?.();
             flash('المدرّسة كتمت المايك بتاعك', 'warn');
           }
           break;
         case 'ma':
           if (from !== room.localParticipant.identity) {
-            room.localParticipant.setMicrophoneEnabled(false).catch(() => {});
+            muteLocalMicRef.current?.();
             flash('المدرّسة كتمت كل المايكات', 'warn');
+          }
+          break;
+        case 'vol':
+          setVolumes((prev) => ({ ...prev, [msg.to]: msg.v }));
+          break;
+        case 'wr':
+          setWaiting(!!msg.on);
+          break;
+        case 'admit':
+          if (msg.to === room.localParticipant.identity) {
+            setWaiting(false);
+            flash('المدرّسة دخّلتك الحصة');
           }
           break;
         case 'au':
@@ -458,6 +479,26 @@ export default function RoomView({ roomName, profile, onLeave }) {
   }, [polls]);
 
   /* ------------------------------ actions ------------------------------ */
+  const muteLocalMic = useCallback(async () => {
+    const lp = roomRef.current?.localParticipant;
+    if (!lp) return;
+    try {
+      const pub = lp.getTrackPublication(Track.Source.Microphone);
+      if (pub?.track) await lp.unpublishTrack(pub.track, true);
+      await lp.setMicrophoneEnabled(false).catch(() => {});
+      stopStream(micStreamRef.current);
+      micStreamRef.current = null;
+    } catch (e) {
+      /* ignore */
+    }
+    setNeedsMicTap(true);
+    force();
+  }, []);
+
+  useEffect(() => {
+    muteLocalMicRef.current = muteLocalMic;
+  }, [muteLocalMic]);
+
   const toggleMic = async () => {
     const lp = roomRef.current?.localParticipant;
     if (!lp || micBusy) return;
@@ -514,6 +555,28 @@ export default function RoomView({ roomName, profile, onLeave }) {
     }
   };
 
+  const toggleWaitingRoom = () => {
+    const on = !waitingRoom;
+    setWaitingRoom(on);
+    setAdmitted([]);
+    send({ t: 'wr', on });
+    flash(on ? 'غرفة الانتظار اتفتحت — الطلبة هيستنوا برّه' : 'غرفة الانتظار اتقفلت');
+  };
+
+  const admit = (identity) => {
+    send({ t: 'admit', to: identity });
+    setAdmitted((a) => [...a, identity]);
+    force();
+  };
+
+  const admitAll = () => {
+    const ids = participants.filter((p) => !p.isLocal && !p.host).map((p) => p.identity);
+    ids.forEach((id) => send({ t: 'admit', to: id }));
+    setAdmitted(ids);
+    force();
+    flash('دخّلت كل اللي مستني');
+  };
+
   const raiseHand = () => {
     const up = !hands[roomRef.current?.localParticipant?.identity];
     setHands((h) => ({ ...h, [roomRef.current.localParticipant.identity]: up }));
@@ -532,10 +595,16 @@ export default function RoomView({ roomName, profile, onLeave }) {
     flash('كتمت كل المايكات');
   };
 
-  const setVolume = (identity, v) => {
-    setVolumes((prev) => ({ ...prev, [identity]: v }));
+  const applyVolume = (identity, v) => {
     const p = roomRef.current?.remoteParticipants.get(identity);
     p?.audioTrackPublications?.forEach((pub) => pub.track?.setVolume?.(v));
+  };
+
+  // the host sets a student's level for the WHOLE room, not just her own mix
+  const setVolume = (identity, v) => {
+    setVolumes((prev) => ({ ...prev, [identity]: v }));
+    applyVolume(identity, v);
+    if (isHost) send({ t: 'vol', to: identity, v });
   };
 
   const goStage = (v) => {
@@ -670,21 +739,9 @@ export default function RoomView({ roomName, profile, onLeave }) {
     }
     try {
       const room = roomRef.current;
-      const src = screenSharer?.screenPub?.track;
-      if (!src) {
-        flash('التسجيل بيبدأ لما حد يشارك الشاشة — من الموبايل استخدم السبورة', 'warn');
-        return;
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = 1280;
-      canvas.height = 720;
-      const ctx = canvas.getContext('2d');
-      const el = src.attach();
-      el.muted = true;
-      el.style.display = 'none';
-      document.body.appendChild(el);
+      if (!room) return;
+      const screenTrack = screenSharer?.screenPub?.track;
 
-      const stream = canvas.captureStream(25);
       const ac = new AudioContext();
       const dest = ac.createMediaStreamDestination();
       const add = (mst) => {
@@ -697,42 +754,84 @@ export default function RoomView({ roomName, profile, onLeave }) {
       room.remoteParticipants.forEach((p) =>
         p.audioTrackPublications.forEach((pub) => add(pub.track?.mediaStreamTrack))
       );
+
+      let stream;
+      let el = null;
+      let stopDraw = null;
+
+      if (screenTrack) {
+        // someone is sharing: record the shared screen together with the sound
+        const canvas = document.createElement('canvas');
+        canvas.width = 1280;
+        canvas.height = 720;
+        const ctx = canvas.getContext('2d');
+        el = screenTrack.attach();
+        el.muted = true;
+        el.style.display = 'none';
+        document.body.appendChild(el);
+        stream = canvas.captureStream(25);
+        let alive = true;
+        const draw = () => {
+          if (!alive) return;
+          const vw = el.videoWidth || 1280;
+          const vh = el.videoHeight || 720;
+          const scale = Math.min(canvas.width / vw, canvas.height / vh);
+          const w = vw * scale;
+          const h = vh * scale;
+          ctx.fillStyle = '#0A1512';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          try {
+            ctx.drawImage(el, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
+          } catch (e) {}
+          requestAnimationFrame(draw);
+        };
+        stopDraw = () => {
+          alive = false;
+        };
+        draw();
+      } else {
+        // audio-only class recording
+        stream = new MediaStream();
+      }
       dest.stream.getAudioTracks().forEach((t) => stream.addTrack(t));
 
-      const rec = new MediaRecorder(stream, { mimeType: 'video/webm' });
+      const wanted = screenTrack ? 'video/webm' : 'audio/webm';
+      const mime = MediaRecorder.isTypeSupported(wanted) ? wanted : '';
+      const rec = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
       const chunks = [];
       rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
-      rec.onstop = () => {
-        const blob = new Blob(chunks, { type: 'video/webm' });
-        const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob);
-        a.download = `hessaty-${roomName}-${new Date().toISOString().slice(0, 16)}.webm`;
-        a.click();
-        src.detach(el);
-        el.remove();
+      rec.onstop = async () => {
+        const blob = new Blob(chunks, { type: rec.mimeType || wanted });
+        stopDraw?.();
+        if (el) {
+          try {
+            screenTrack.detach(el);
+          } catch (e) {}
+          el.remove();
+        }
         ac.close().catch(() => {});
         setRecording(false);
+        if (isHost && info?.id && blob.size > 2000) {
+          try {
+            const url = await uploadRecording(blob, info.id, screenTrack ? 'webm' : 'webm');
+            setRecUrl(url);
+            await supabase.from('cls_sessions').update({ recording_url: url }).eq('id', info.id);
+            flash('التسجيل اتحفظ في صفحة الحصة');
+            return;
+          } catch (e) {
+            /* fall through to a local download */
+          }
+        }
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `7sa-${roomName}-${new Date().toISOString().slice(0, 16)}.webm`;
+        a.click();
         flash('التسجيل اتحفظ على جهازك');
-      };
-      const draw = () => {
-        if (rec.state !== 'recording') return;
-        const vw = el.videoWidth || 1280;
-        const vh = el.videoHeight || 720;
-        const scale = Math.min(canvas.width / vw, canvas.height / vh);
-        const w = vw * scale;
-        const h = vh * scale;
-        ctx.fillStyle = '#0A1512';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        try {
-          ctx.drawImage(el, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h);
-        } catch (e) {}
-        requestAnimationFrame(draw);
       };
       rec.start(1000);
       recorderRef.current = rec;
       setRecording(true);
-      draw();
-      flash('بدأ التسجيل على جهازك');
+      flash(screenTrack ? 'بنسبجل الصوت والشاشة' : 'بنسبجل الصوت');
     } catch (e) {
       setRecording(false);
       flash('التسجيل مش متاح على المتصفح ده', 'warn');
@@ -969,6 +1068,109 @@ export default function RoomView({ roomName, profile, onLeave }) {
             }
           />
 
+          {!isHost && waiting && (
+            <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 rounded-2xl bg-ink-900/95 p-6 text-center">
+              <span className="flex h-14 w-14 items-center justify-center rounded-full bg-clay/20 text-clay-100">
+                <Clock size={24} />
+              </span>
+              <p className="text-[15px] font-extrabold text-chalk">مستنيين المدرّسة تدخّلك</p>
+              <p className="max-w-xs text-[12.5px] leading-relaxed text-chalk/55">
+                انت في غرفة الانتظار. لما المدرّسة تفتحلك الحصة هتشوف السبورة وتقدر تشارك.
+              </p>
+            </div>
+          )}
+
+          {dockOpen && isHost && (
+            <div className="absolute inset-x-0 bottom-0 z-40 rounded-t-2xl border-t border-white/10 bg-ink-800 p-3 shadow-2xl">
+              <div className="mb-2 flex items-center justify-between">
+                <h3 className="text-[13px] font-extrabold text-chalk">أدوات المدرّسة</h3>
+                <button className="rounded-lg p-1.5 text-chalk/50 hover:bg-white/10" onClick={() => setDockOpen(false)}>
+                  <X size={15} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  className={`room-btn !py-2 text-[12px] ${recording ? 'room-btn-on' : ''}`}
+                  onClick={toggleRecording}
+                >
+                  <Circle size={13} /> {recording ? 'اقفل التسجيل' : 'سجّل الحصة'}
+                </button>
+                <button
+                  className={`room-btn !py-2 text-[12px] ${waitingRoom ? 'room-btn-on' : ''}`}
+                  onClick={toggleWaitingRoom}
+                >
+                  <Users size={13} /> غرفة الانتظار {waitingRoom ? 'شغالة' : 'مقفولة'}
+                </button>
+                <button className="room-btn !py-2 text-[12px]" onClick={hostMuteAll}>
+                  <MicOff size={13} /> اكتم الكل
+                </button>
+                <button className="room-btn !py-2 text-[12px]" onClick={() => setDockOpen(false)}>
+                  <Check size={13} /> تمام
+                </button>
+              </div>
+
+              {waitingRoom && (
+                <div className="mt-2 rounded-xl border border-white/10 bg-white/[0.03] p-2">
+                  <div className="mb-1 flex items-center justify-between">
+                    <span className="text-[11.5px] font-bold text-chalk/60">
+                      في الانتظار: {participants.filter((p) => !p.isLocal && !p.host && !admitted.includes(p.identity)).length}
+                    </span>
+                    <button className="text-[11px] font-bold text-sage-200" onClick={admitAll}>
+                      دخّل الكل
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {participants
+                      .filter((p) => !p.isLocal && !p.host && !admitted.includes(p.identity))
+                      .map((p) => (
+                        <button
+                          key={p.identity}
+                          onClick={() => admit(p.identity)}
+                          className="rounded-lg bg-sage/15 px-2 py-1 text-[11px] font-bold text-sage-100"
+                        >
+                          {p.name} · دخّل
+                        </button>
+                      ))}
+                  </div>
+                </div>
+              )}
+
+              {recUrl && (
+                <a
+                  href={recUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-2 block truncate rounded-lg bg-white/[0.05] px-2 py-1.5 text-[11px] font-bold text-sage-200"
+                >
+                  تسجيل الحصة — نزّله من هنا
+                </a>
+              )}
+
+              <div className="mt-2 space-y-1.5">
+                {participants
+                  .filter((p) => !p.isLocal && !p.host)
+                  .map((p) => (
+                    <div key={p.identity} className="flex items-center gap-2">
+                      <span className="w-20 shrink-0 truncate text-[11.5px] font-bold text-chalk/70">{p.name}</span>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.05"
+                        value={volumes[p.identity] ?? 1}
+                        onChange={(e) => setVolume(p.identity, Number(e.target.value))}
+                        className="vol flex-1"
+                      />
+                      <span className="tnum w-8 text-[10.5px] font-bold text-chalk/45">
+                        {Math.round((volumes[p.identity] ?? 1) * 100)}%
+                      </span>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
           {shareHint && (
             <div className="absolute inset-0 z-40 flex items-end justify-center bg-black/60 p-4 md:items-center">
               <div className="w-full max-w-sm rounded-2xl border border-white/10 bg-ink-800 p-5 text-right shadow-2xl">
@@ -1172,6 +1374,11 @@ export default function RoomView({ roomName, profile, onLeave }) {
           <CtrlBtn on={stage === 'board'} onClick={() => goStage(stage === 'board' ? 'video' : 'board')} title="السبورة">
             <PencilLine size={17} />
           </CtrlBtn>
+          {isHost && (
+            <CtrlBtn on={dockOpen} onClick={() => setDockOpen((d) => !d)} title="أدوات المدرّسة">
+              <Settings2 size={17} />
+            </CtrlBtn>
+          )}
           {!isHost && (
             <CtrlBtn on={!!hands[roomRef.current?.localParticipant?.identity]} onClick={raiseHand} title="ارفع يدك">
               <Hand size={17} />

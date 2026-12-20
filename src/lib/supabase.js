@@ -62,3 +62,14 @@ export async function uploadBoardImage(blob, sessionId) {
   const { data } = supabase.storage.from('cls-boards').getPublicUrl(path);
   return data.publicUrl;
 }
+
+export async function uploadRecording(blob, sessionId, ext = 'webm') {
+  const path = `${sessionId}/rec-${Date.now()}.${ext}`;
+  const { error } = await supabase.storage.from('cls-boards').upload(path, blob, {
+    contentType: blob.type || 'video/webm',
+    upsert: false,
+  });
+  if (error) throw error;
+  const { data } = supabase.storage.from('cls-boards').getPublicUrl(path);
+  return data.publicUrl;
+}
