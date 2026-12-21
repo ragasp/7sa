@@ -114,7 +114,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const [econAudio, setEconAudio] = useState(() => readFlag('7sa.econ.audio'));
   const econScreenRef = useRef(econScreen);
   const econAudioRef = useRef(econAudio);
-  const [net, setNet] = useState({ ping: null, sent: 0, recv: 0 });
+  const [net, setNet] = useState({ ping: null, sent: 0, recv: 0, relayed: false });
 
   const strokesRef = useRef([]);
   const volumesRef = useRef({});
@@ -125,6 +125,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const startedRef = useRef(Date.now());
   const isHostRef = useRef(false);
   const muteLocalMicRef = useRef(null);
+  const pendingPointsRef = useRef({ pts: {}, raf: 0 });
 
   useEffect(() => {
     isHostRef.current = isHost;
@@ -156,12 +157,14 @@ export default function RoomView({ roomName, profile, onLeave }) {
     setTimeout(() => setToast((t) => (t && Date.now() - t.id >= 2400 ? null : t)), 2600);
   }, []);
 
-  const send = useCallback((obj) => {
+  const send = useCallback((obj, opts) => {
     const room = roomRef.current;
     if (!room || room.state !== ConnectionState.Connected) return;
     try {
       room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(obj)), {
-        reliable: true,
+        // drawing points travel on the lossy channel: lowest latency, and a
+        // dropped point never matters because the finished stroke is resent.
+        reliable: opts?.reliable !== false,
         topic: TOPIC,
       });
     } catch (e) {
@@ -306,6 +309,24 @@ export default function RoomView({ roomName, profile, onLeave }) {
           setPolls((p) => (p[msg.id] ? { ...p, [msg.id]: { ...p[msg.id], ended: true } } : p));
           break;
         case 'd':
+          setStrokes((prev) => {
+            const i = prev.findIndex((s) => s.id === msg.s.id);
+            if (i === -1) return [...prev, msg.s];
+            const next = prev.slice();
+            next[i] = msg.s;
+            return next;
+          });
+          break;
+        case 'dp':
+          setStrokes((prev) => {
+            const i = prev.findIndex((s) => s.id === msg.id);
+            if (i === -1) return prev;
+            const next = prev.slice();
+            next[i] = { ...next[i], points: [...next[i].points, ...(msg.pts || [])] };
+            return next;
+          });
+          break;
+        case 'de':
           setStrokes((prev) => {
             const i = prev.findIndex((s) => s.id === msg.s.id);
             if (i === -1) return [...prev, msg.s];
@@ -757,8 +778,45 @@ export default function RoomView({ roomName, profile, onLeave }) {
     setStrokes((prev) => [...prev, withLayer]);
     send({ t: 'd', s: withLayer });
   };
-  const onStrokePoint = (s) => send({ t: 'd', s });
-  const onStrokeEnd = (s) => send({ t: 'd', s });
+  // The drawer paints from local state straight away; only the new points go
+  // over the wire, once per animation frame, on the lossy channel.
+  const onStrokePoint = (s, point) => {
+    const P = pendingPointsRef.current;
+    (P.pts[s.id] = P.pts[s.id] || []).push(point);
+    if (P.raf) return;
+    P.raf = requestAnimationFrame(() => {
+      const batch = P.pts;
+      P.pts = {};
+      P.raf = 0;
+      for (const [id, pts] of Object.entries(batch)) {
+        setStrokes((prev) => {
+          const i = prev.findIndex((x) => x.id === id);
+          if (i === -1) return prev;
+          const next = prev.slice();
+          next[i] = { ...next[i], points: [...next[i].points, ...pts] };
+          return next;
+        });
+        send({ t: 'dp', id, pts }, { reliable: false });
+      }
+    });
+  };
+  const onStrokeEnd = (s) => {
+    const P = pendingPointsRef.current;
+    if (P.raf) {
+      cancelAnimationFrame(P.raf);
+      P.raf = 0;
+    }
+    P.pts = {};
+    setStrokes((prev) => {
+      const i = prev.findIndex((x) => x.id === s.id);
+      if (i === -1) return [...prev, { ...s, layer: boardMode }];
+      const next = prev.slice();
+      next[i] = { ...s, layer: next[i].layer || boardMode };
+      return next;
+    });
+    // reliable, once per stroke: repairs anything the lossy stream dropped
+    send({ t: 'de', s: { ...s, layer: boardMode } });
+  };
   const undo = () => {
     setStrokes((prev) => {
       const idx = [...prev].reverse().findIndex((st) => (st.layer || 'board') === boardMode);
@@ -1013,6 +1071,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
       let sent = 0;
       let recv = 0;
       let ping = null;
+      let relayed = false;
       for (const pc of pcs) {
         let report;
         try {
@@ -1021,20 +1080,32 @@ export default function RoomView({ roomName, profile, onLeave }) {
           continue;
         }
         const pairs = [];
+        const kinds = new Map();
         report.forEach((st) => {
           if (st.type === 'outbound-rtp' && Number.isFinite(st.bytesSent)) sent += st.bytesSent;
           if (st.type === 'inbound-rtp' && Number.isFinite(st.bytesReceived)) recv += st.bytesReceived;
           if (st.type === 'candidate-pair') pairs.push(st);
+          if (st.type === 'local-candidate' || st.type === 'remote-candidate') kinds.set(st.id, st.candidateType);
         });
+        let best = null;
         pairs.forEach((p) => {
           const rtt = p.currentRoundTripTime;
           if (p.state === 'succeeded' && p.nominated && Number.isFinite(rtt)) {
             const ms = Math.round(rtt * 1000);
-            if (ping === null || ms < ping) ping = ms;
+            if (ping === null || ms < ping) {
+              ping = ms;
+              best = p;
+            }
           }
         });
+        // a relayed path (TURN) adds a hop, which is what pushes the ping up
+        if (best && (kinds.get(best.localCandidateId) === 'relay' || kinds.get(best.remoteCandidateId) === 'relay')) {
+          relayed = true;
+        }
       }
-      if (alive) setNet({ ping, sent, recv });
+      // keep the last known ping when a sample comes back empty (idle room),
+      // so the readout never flickers to a dash
+      if (alive) setNet((prev) => ({ ping: ping ?? prev.ping, sent, recv, relayed: ping == null ? prev.relayed : relayed }));
     };
     read();
     const id = setInterval(read, 2000);
@@ -1272,6 +1343,9 @@ export default function RoomView({ roomName, profile, onLeave }) {
                 <p className="mt-1 text-[10.5px] leading-relaxed text-chalk/50">
                   {econScreen ? 'الشاشة: 720p · 5 إطار · حتى 600 كيلوبت' : 'الشاشة: 1080p · 15 إطار · حتى 2.5 ميجابت'} ·{' '}
                   {econAudio ? 'الصوت: 24 كيلوبت' : 'الصوت: 48 كيلوبت'}
+                </p>
+                <p className="mt-0.5 text-[10.5px] leading-relaxed text-chalk/45">
+                  المسار: {net.ping == null ? '—' : net.relayed ? 'عبر سيرفر وسيط (أبطأ)' : 'مباشر'}
                 </p>
               </div>
 
