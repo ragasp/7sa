@@ -121,6 +121,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
 
   const strokesRef = useRef([]);
   const boardRef = useRef({ bg: null, aspect: null, page: 0, pages: 0, name: '', url: '' });
+  const boardModeRef = useRef('board');
   const volumesRef = useRef({});
   const messagesRef = useRef([]);
   const pollsRef = useRef({});
@@ -181,6 +182,12 @@ export default function RoomView({ roomName, profile, onLeave }) {
       /* ignore */
     }
   }, []);
+
+  // the host's screen is the class screen: the layer (board / PDF) is pushed to everyone
+  useEffect(() => {
+    boardModeRef.current = boardMode;
+    if (isHostRef.current) send({ t: 'layer', v: boardMode });
+  }, [boardMode, send]);
 
   // Android/iOS block remote audio until the page has a real user gesture.
   useEffect(() => {
@@ -380,6 +387,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
               send({ t: 'pdf', url: b.url, name: b.name, pages: b.pages });
               send({ t: 'bgp', page: b.page || 1 });
             }
+            send({ t: 'layer', v: boardModeRef.current });
             const all = strokesRef.current;
             const chunk = 120;
             const n = Math.ceil(all.length / chunk) || 1;
@@ -396,6 +404,12 @@ export default function RoomView({ roomName, profile, onLeave }) {
           break;
         case 'react':
           setFloaters((f) => [...f.slice(-14), { id: `${Date.now()}${Math.random()}`, e: msg.e, n: msg.n || '' }]);
+          break;
+        case 'layer':
+          // only the host picks what the class looks at
+          if ((msg.v === 'doc' || msg.v === 'board') && parseMeta(participant?.metadata).host) {
+            setBoardMode(msg.v);
+          }
           break;
         case 'stage':
           // only the host may move the whole class; students follow, never lead
@@ -1700,9 +1714,11 @@ export default function RoomView({ roomName, profile, onLeave }) {
               {screenSharer?.isLocal ? <MonitorOff size={17} /> : <MonitorUp size={17} />}
             </CtrlBtn>
           )}
-          <CtrlBtn on={stage === 'board'} onClick={() => goStage(stage === 'board' ? 'video' : 'board')} title="السبورة">
-            <PencilLine size={17} />
-          </CtrlBtn>
+          {isHost && (
+            <CtrlBtn on={stage === 'board'} onClick={() => goStage(stage === 'board' ? 'video' : 'board')} title="السبورة">
+              <PencilLine size={17} />
+            </CtrlBtn>
+          )}
           {isHost && (
             <CtrlBtn on={dockOpen} onClick={() => setDockOpen((d) => !d)} title="أدوات المدرّسة">
               <Settings2 size={17} />
