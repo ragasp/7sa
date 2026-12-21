@@ -688,7 +688,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
         await lp.setScreenShareEnabled(false);
       } else {
         await startShare(lp);
-        setStage('video');
+        goStage('video'); // and take the whole class there with us
       }
       force();
     } catch (e) {
