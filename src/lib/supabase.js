@@ -74,3 +74,15 @@ export async function uploadRecording(blob, sessionId, ext = 'webm') {
   const { data } = supabase.storage.from('cls-boards').getPublicUrl(path);
   return data.publicUrl;
 }
+
+export async function uploadPdfFile(blob, sessionId, name = 'file.pdf') {
+  const safe = String(name || 'file.pdf').replace(/[^\w.\-]+/g, '_').slice(-60);
+  const path = `${sessionId}/${Date.now()}-${safe}`;
+  const { error } = await supabase.storage.from('cls-boards').upload(path, blob, {
+    contentType: 'application/pdf',
+    upsert: false,
+  });
+  if (error) throw error;
+  const { data } = supabase.storage.from('cls-boards').getPublicUrl(path);
+  return data.publicUrl;
+}

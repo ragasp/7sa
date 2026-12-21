@@ -31,6 +31,8 @@ import {
   Radio,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  ChevronDown,
   Disc,
   Square,
   Maximize2,
@@ -41,7 +43,7 @@ import {
 } from 'lucide-react';
 import Whiteboard from './Whiteboard';
 import { ChatPanel, PeoplePanel, PollsPanel, AiPanel } from './Panels';
-import { supabase, getRoomToken, LIVEKIT_URL, askAssistant, uploadBoardImage, uploadRecording } from '../lib/supabase';
+import { supabase, getRoomToken, LIVEKIT_URL, askAssistant, uploadBoardImage, uploadRecording, uploadPdfFile } from '../lib/supabase';
 import { fmtDuration, initials, avatarColor, fmtData } from '../lib/format';
 import { requestMic, acquireMicStream, stopStream, deviceMessage, canShareScreen } from '../lib/media';
 import { Mark } from './Brand';
@@ -72,7 +74,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const [polls, setPolls] = useState({});
   const [volumes, setVolumes] = useState({});
   const [strokes, setStrokes] = useState([]);
-  const [board, setBoard] = useState({ bg: null, aspect: null, page: 0, pages: 0, name: '' });
+  const [board, setBoard] = useState({ bg: null, aspect: null, page: 0, pages: 0, name: '', url: '' });
   const [tool, setTool] = useState('pen');
   const [color, setColor] = useState('#D9603B');
   const [size, setSize] = useState(3);
@@ -101,6 +103,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const [micBusy, setMicBusy] = useState(false);
   const [shareHint, setShareHint] = useState(false);
   const [boardMode, setBoardMode] = useState('board');
+  const [pageInput, setPageInput] = useState('1');
 
   // host economy toggles (kept between sessions) + live network readout
   const readFlag = (k) => {
@@ -117,6 +120,7 @@ export default function RoomView({ roomName, profile, onLeave }) {
   const [net, setNet] = useState({ ping: null, sent: 0, recv: 0, relayed: false });
 
   const strokesRef = useRef([]);
+  const boardRef = useRef({ bg: null, aspect: null, page: 0, pages: 0, name: '', url: '' });
   const volumesRef = useRef({});
   const messagesRef = useRef([]);
   const pollsRef = useRef({});
@@ -142,6 +146,12 @@ export default function RoomView({ roomName, profile, onLeave }) {
   useEffect(() => {
     strokesRef.current = strokes;
   }, [strokes]);
+  useEffect(() => {
+    boardRef.current = board;
+  }, [board]);
+  useEffect(() => {
+    setPageInput(String(board.page || 1));
+  }, [board.page]);
   useEffect(() => {
     volumesRef.current = volumes;
   }, [volumes]);
@@ -351,8 +361,25 @@ export default function RoomView({ roomName, profile, onLeave }) {
           setBoard({ bg: msg.url, aspect: msg.aspect || null, page: msg.page || 0, pages: msg.pages || 0, name: msg.name || '' });
           if (!msg.silent) flash('المدرّسة فتحت ملف على السبورة');
           break;
+        case 'pdf':
+          setStrokes([]);
+          setBoardMode('doc');
+          goStage('board');
+          setBoard((b) => ({ ...b, url: msg.url, name: msg.name || b.name, pages: msg.pages || b.pages, page: 1 }));
+          openPdfFromUrl(msg.url, 1).catch((e) => flash(`الملف مش ظاهر — ${String(e?.message || e).slice(0, 40)}`, 'warn'));
+          flash('المدرّسة فتحت ملف على السبورة');
+          break;
+        case 'bgp':
+          setBoard((b) => ({ ...b, page: msg.page }));
+          renderPdfPage(msg.page).catch(() => {});
+          break;
         case 'sr':
           if (room.localParticipant.permissions?.canPublish) {
+            const b = boardRef.current;
+            if (b.url) {
+              send({ t: 'pdf', url: b.url, name: b.name, pages: b.pages });
+              send({ t: 'bgp', page: b.page || 1 });
+            }
             const all = strokesRef.current;
             const chunk = 120;
             const n = Math.ceil(all.length / chunk) || 1;
@@ -831,41 +858,89 @@ export default function RoomView({ roomName, profile, onLeave }) {
     send({ t: 'cl', layer: boardMode });
   };
 
-  async function loadPdf(file, pageNum = 1) {
+  async function ensurePdfLib() {
+    const pdfjs = await import('pdfjs-dist');
+    const worker = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
+    pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
+    return pdfjs;
+  }
+
+  // Render one page locally. Every client renders the same file itself, so no
+  // image is uploaded per page and a page turn costs one tiny message.
+  async function renderPdfPage(pageNum) {
+    const doc = pdfRef.current;
+    if (!doc) return;
+    const page = await doc.getPage(pageNum);
+    const viewport = page.getViewport({ scale: 1.7 });
+    const canvas = document.createElement('canvas');
+    canvas.width = viewport.width;
+    canvas.height = viewport.height;
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    setBoard((b) => ({
+      ...b,
+      bg: dataUrl,
+      aspect: viewport.width / viewport.height,
+      page: pageNum,
+      pages: doc.numPages,
+    }));
+  }
+
+  async function openPdfFile(file) {
     try {
-      const pdfjs = await import('pdfjs-dist');
-      const worker = await import('pdfjs-dist/build/pdf.worker.min.mjs?url');
-      pdfjs.GlobalWorkerOptions.workerSrc = worker.default;
-      let doc = pdfRef.current;
-      if (!doc || file) {
-        doc = await pdfjs.getDocument({ data: await file.arrayBuffer(), isEvalSupported: false }).promise;
-        pdfRef.current = doc;
-      }
-      const page = await doc.getPage(pageNum);
-      const viewport = page.getViewport({ scale: 1.7 });
-      const canvas = document.createElement('canvas');
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-      const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.86));
-      const url = await uploadBoardImage(blob, info?.id || roomName);
-      const aspect = viewport.width / viewport.height;
-      setBoard({ bg: url, aspect, page: pageNum, pages: doc.numPages, name: file?.name || board.name });
+      const pdfjs = await ensurePdfLib();
+      const buf = await file.arrayBuffer();
+      const doc = await pdfjs.getDocument({ data: buf.slice(0), isEvalSupported: false }).promise;
+      pdfRef.current = doc;
       setStrokes([]);
-      send({ t: 'bg', url, aspect, page: pageNum, pages: doc.numPages, name: file?.name || board.name });
-      send({ t: 'cl' });
-      goStage('board');
       setBoardMode('doc');
+      goStage('board');
+      setBoard((b) => ({ ...b, name: file.name, page: 1, pages: doc.numPages, url: '' }));
+      await renderPdfPage(1); // the host sees page 1 right away
+      send({ t: 'cl' });
+      send({ t: 'bgp', page: 1 });
+      // one upload for the whole file; students then render it themselves
+      try {
+        const url = await uploadPdfFile(new Blob([buf], { type: 'application/pdf' }), info?.id || roomName, file.name);
+        setBoard((b) => ({ ...b, url }));
+        send({ t: 'pdf', url, name: file.name, pages: doc.numPages });
+      } catch (e) {
+        flash('الملف اتفتح عندك بس — مقدرناش نبعته للطلبة', 'warn');
+      }
     } catch (e) {
       flash(`مش عارفين نفتح الملف ده — جرّب PDF تاني${e?.message ? ` (${String(e.message).slice(0, 40)})` : ''}`, 'warn');
     }
   }
 
+  async function openPdfFromUrl(url, pageNum = 1) {
+    const pdfjs = await ensurePdfLib();
+    // fetch the bytes ourselves: pdf.js would otherwise send Range requests,
+    // which the storage endpoint does not answer with CORS headers
+    const res = await fetch(url, { cache: 'force-cache' });
+    if (!res.ok) throw new Error(`pdf-fetch-${res.status}`);
+    const buf = await res.arrayBuffer();
+    pdfRef.current = await pdfjs.getDocument({ data: buf, isEvalSupported: false }).promise;
+    await renderPdfPage(pageNum);
+  }
+
+  async function jumpToPage() {
+    const doc = pdfRef.current;
+    if (!doc) return;
+    const n = Math.min(doc.numPages, Math.max(1, parseInt(pageInput, 10) || 1));
+    setPageInput(String(n));
+    if (n === (boardRef.current.page || 1)) return;
+    await renderPdfPage(n); // local first, then the room
+    send({ t: 'bgp', page: n });
+  }
+
   async function changePage(dir) {
-    if (!pdfRef.current) return;
-    const next = Math.min(board.pages, Math.max(1, board.page + dir));
-    if (next === board.page) return;
-    await loadPdf(null, next);
+    const doc = pdfRef.current;
+    if (!doc) return;
+    const cur = boardRef.current.page || 1;
+    const next = Math.min(doc.numPages, Math.max(1, cur + dir));
+    if (next === cur) return;
+    await renderPdfPage(next); // local first, then tell the room
+    send({ t: 'bgp', page: next });
   }
 
   /* ------------------------------ recording ------------------------------ */
@@ -1502,21 +1577,36 @@ export default function RoomView({ roomName, profile, onLeave }) {
                   className="sr-only"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
-                    if (f) loadPdf(f, 1);
+                    if (f) openPdfFile(f);
                     e.target.value = '';
                   }}
                 />
               </label>
               {board.pages > 0 && (
                 <div className="flex items-center gap-1">
-                  <ToolBtn onClick={() => changePage(-1)} title="صفحة قبل">
-                    <ChevronRight size={15} />
+                  <ToolBtn onClick={() => changePage(-1)} title="الصفحة اللي قبل">
+                    <ChevronUp size={15} />
                   </ToolBtn>
-                  <span className="tnum text-[11.5px] font-bold text-chalk/60">
-                    {board.page}/{board.pages}
-                  </span>
-                  <ToolBtn onClick={() => changePage(1)} title="صفحة بعد">
-                    <ChevronLeft size={15} />
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min={1}
+                    max={board.pages}
+                    value={pageInput}
+                    onChange={(e) => setPageInput(e.target.value)}
+                    onBlur={jumpToPage}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        jumpToPage();
+                      }
+                    }}
+                    className="tnum w-10 rounded-md border border-white/15 bg-white/10 px-1 py-0.5 text-center text-[11.5px] font-bold text-chalk/85 outline-none focus:border-clay/60"
+                    title="اكتب رقم الصفحة واضغط Enter"
+                  />
+                  <span className="tnum text-[11.5px] font-bold text-chalk/45">/ {board.pages}</span>
+                  <ToolBtn onClick={() => changePage(1)} title="الصفحة اللي بعد">
+                    <ChevronDown size={15} />
                   </ToolBtn>
                 </div>
               )}
